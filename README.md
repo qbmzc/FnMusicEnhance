@@ -1,41 +1,150 @@
 # FnMusicEnhance · 飞牛音乐增强
 
-通过 nginx(`/music-enhance/` 路径 → unix socket)为飞牛音乐（trim.music）提供其原生不存在的接口，增强手机 App 功能。
+给飞牛音乐（trim.music）补上原生不具备的能力，一个应用包包含两部分：
 
-- 仅依赖 Python 标准库（无第三方依赖）
-- 监听 unix socket `/var/run/fnmusic_enhance.sock`(经 nginx `/music-enhance/` 对外)
-- 依赖应用：`trim.music`
+- **在线音乐**：反向代理接管飞牛音乐后端 socket，把网易云音乐（唯一在线音源）注入飞牛音乐 App——在线搜索、播放、扫码登录、每日推荐、红心/歌单同步、播放历史、下载归档、播放缓存与预取、按网络音质策略、本地曲库优先。
+- **移动端增强接口**：独立 unix socket + nginx `/music-enhance/`，为手机端 FeiNiuMusic 提供文件夹视图、歌词/封面/实体编辑、五平台数据源搜索与批量匹配、歌单导入。
+
+- 依赖应用：`trim.music`、`trim.music:python312`
+- 停止 / 卸载时自动把 `/var/run/trim_music.socket` 还原给飞牛官方后端，原功能不受影响
+- 桌面入口「飞牛音乐增强」：扫码登录与全部配置都在管理页完成
 
 ## 功能
 
-| 接口 | 说明 |
-| --- | --- |
-| `GET /health` | 探活 + token 校验 |
-| `GET /music/api/v1/folder/list` | 文件夹视图（目录树 + 文件 + track guid） |
-| `POST /music/api/v1/lyric/list` | 歌词回写 |
-| `POST /music/api/v1/cover` | 歌手 / 专辑封面写入 |
-| `POST /music/api/v1/entity` | 歌手 / 专辑改名、创建实体 |
-| `GET /music/api/v1/search/sources` | 数据源平台列表（客户端决定启用哪些） |
-| `POST /music/api/v1/search/songs` | 多平台歌曲搜索（按客户端 `sources` 顺序分组） |
-| `POST /music/api/v1/search/covers` | 封面搜索（扁平列表） |
-| `POST /music/api/v1/search/lyrics` | 歌词获取（原文 + 翻译 + 罗马音） |
+### 在线音乐
 
-对应的手机端（FeiNiuMusic）功能：
+| 功能 | 说明 |
+| --- | --- |
+| 在线搜索 | 飞牛音乐 App 搜索时并发查询网易云，在线结果注入官方结果列表（本地结果不受影响） |
+| 在线播放 | 302 直连 CDN / NAS 中转落缓存 / 本地文件直出；客户端不支持的格式以 HLS 转码兜底 |
+| 扫码登录 | 管理页展示二维码，手机网易云扫码；凭证只保存在本机，仅管理员可操作 |
+| 每日推荐 | 抓取网易云官方日推注入歌单列表；另有「本地每日推荐」每天从曲库随机抽 N 首 |
+| 歌单 | 我的歌单 / 推荐 / 排行榜 / 分类 / 新碟 / 私人 FM 等口径，支持手动排序、曲目缓存秒开、每日定时刷新 |
+| 收藏与历史 | 红心同步网易云「我喜欢的音乐」；在线收藏本地归档；播放历史上报与查询 |
+| 下载 | 收藏自动下载（可关）、后台下载任务、管理页查看任务 |
+| 音质策略 | 局域网 / 非局域网两档独立设置，按客户端网络自动选择；账号无对应权益时自动降档，不导致播放失败 |
+| 本地优先 | 在线曲目优先匹配本地同名文件，命中且音质合适时直接读本地 |
+| 预取与缓存 | 下一首预取、播放缓存容量上限（默认 10GB）自动淘汰、封面 CDN 缩图 |
+| 自愈 | 看门狗轮询：代理被杀 / socket 接管丢失时自动恢复 |
+| 提醒 | PushPlus 推送（可选）：登录态失效、掉登录、登录成功、VIP 临期 |
+
+### 移动端增强接口（原有能力，详见下文接口文档）
 
 - **歌词修改**：读取 / 编辑 / 保存歌词
 - **歌手 / 专辑编辑**：改名、写封面、创建实体
 - **文件夹视图**：按 NAS 目录层级浏览音乐，支持排序、分页、随机播放、递归搜索、CUE 整轨拆分
-- **数据源搜索**：歌曲信息 / 歌词 / 封面一键匹配、批量匹配、播放无歌词自动搜索（数据源在 NAS 侧实现，App 端无需安装插件）
+- **数据源搜索**：网易云 / QQ / 酷狗 / 汽水 / Apple 五平台歌曲信息、歌词、封面一键匹配，批量匹配、播放无歌词自动搜索
+- **歌单导入**：按歌单批量匹配写入曲库
+- **批量刷新**：全库歌曲元数据、歌手/专辑封面批量刷新
+
+## 运行架构
+
+```
+飞牛音乐 App ──► /var/run/trim_music.socket
+                     │ 由本应用接管（官方后端被移到底下的 upstream）
+                     ▼
+             proxy（FastAPI，root）
+              ├─ 本地曲目 / 官方接口 ──► /var/run/trim_music_upstream.socket
+              ├─ 在线音源 ──► musicbox-service 127.0.0.1:8770（降权运行）
+              └─ 管理页 ui.sock ──► 飞牛桌面「飞牛音乐增强」（/app/FnMusicEnhance）
+
+手机 App（FeiNiuMusic）──► nginx /music-enhance/ ──► app/server（/var/run/fnmusic_enhance.sock）
+```
+
+- 接管是幂等的：先探测目标 socket 身份（官方 / 代理 / 残留）再动作，绝不误删官方活 socket
+- 停止 / 卸载 / 升级前会把官方 socket 复位，不会让飞牛音乐失效
+- 代理与管理页需要读写官方 socket / 网关 socket，以 root 运行；网易云音源服务降权到专用包用户
+
+## 安装与首次使用
+
+1. 应用中心安装本应用（依赖 `trim.music` 与 `python312`）。向导可设置：网易云音质、未登录降级策略、每日推荐、音源监听地址、PushPlus、pip 镜像源
+2. 安装完成后，在飞牛桌面打开「飞牛音乐增强」，用手机网易云扫码登录
+   - 扫码决定整个 NAS 使用哪个网易云账号的权益；未登录时默认降级为只播免费曲目
+3. 打开飞牛音乐 App 正常搜索 / 播放，即可看到在线结果与歌单
+
+### 从旧版升级
+
+若曾使用独立的「飞牛音乐扩展（网易云）」（应用 `fnmusicext`）或脚本安装的 `fnmusic-ext.service`，请**先停止旧版**再启动本应用。安装时会自动复制旧配置、网易云登录凭证、在线收藏与播放历史，旧数据保持原样。
+
+## 数据目录
+
+| 路径 | 说明 |
+| --- | --- |
+| `$PKGVAR/app` | 运行载荷与配置：`.env`、`.venv-proxy` / `.venv-musicbox`、`cache`、`media-cache`、收藏 / 历史 / 推荐缓存 |
+| `$PKGVAR/musicbox-data` | 网易云登录凭证（跨安装 / 重装持久） |
+| `$PKGVAR/playlist_cache` | 歌单注册表（名称与封面） |
+| `$PKGVAR/logs` | 运行日志（默认超过 10MB 截断保留尾部，超过 30 天清理） |
+
+`$PKGVAR` 默认为 `/vol1/@appvar/FnMusicEnhance`。
+
+## 配置
+
+向导字段写入 `$PKGVAR/app/.env`；安装后可在管理页修改大部分配置（保存后自动重启服务）。主要环境变量：
+
+| 变量 | 说明 | 默认 |
+| --- | --- | --- |
+| `FNMUSIC_NETEASE_QUALITY` | 向网易云请求的音质档位 | `lossless` |
+| `FNMUSIC_QUALITY_WIFI` / `FNMUSIC_QUALITY_CELLULAR` | 局域网 / 非局域网播放档位 | `lossless` / `exhigh` |
+| `FNMUSIC_FREE_ONLY_ON_LOGOUT` | 未登录时降级为只播免费曲目 | `true` |
+| `FNMUSIC_DAILY_ENABLED` / `FNMUSIC_DAILY_LIMIT` | 网易云每日推荐开关 / 曲目数 | `true` / `20` |
+| `FNMUSIC_LOCAL_DAILY_ENABLED` / `FNMUSIC_LOCAL_DAILY_LIMIT` | 本地每日推荐开关 / 曲目数 | `true` / `50` |
+| `FNMUSIC_LOCAL_FIRST` | 本地曲库优先播放 | `true` |
+| `FNMUSIC_DOWNLOAD_DIR` / `FNMUSIC_DOWNLOAD_ON_FAVORITE` | 收藏归档目录 / 收藏自动下载 | 空 / `true` |
+| `FNMUSIC_MEDIA_CACHE_DIR` / `FNMUSIC_MEDIA_CACHE_MAX_MB` | 播放缓存目录 / 容量上限 | `$RUN_DIR/media-cache` / `10240` |
+| `FNMUSIC_TARGET_SOCK` / `FNMUSIC_UPSTREAM_SOCK` | 接管目标 / 官方后端 socket | `/var/run/trim_music.socket` / `/var/run/trim_music_upstream.socket` |
+| `FNMUSIC_MUSICBOX_BIND` | 音源服务监听地址 | `127.0.0.1` |
+| `FNMUSIC_PUSHPLUS_ENABLED` 等 | PushPlus 推送配置 | 关闭 / 空 |
+
+完整键与注释见 `app/bin/setup.sh` 的 `write_env_file` 与管理页。
+
+## 管理页
+
+飞牛桌面「飞牛音乐增强」（微应用 iframe，走 `ui.sock`，仅管理员可访问）：
+
+- 网易云扫码登录与登录态
+- 运行状态：socket 接管、官方后端与音源服务健康、日志
+- 下载任务列表
+- 配置：音质策略、每日推荐、收藏下载、缓存与曲库目录授权、PushPlus
+- 歌单顺序（手动排序）与歌单缓存预热
 
 ## 认证
 
-所有业务接口通过请求头 `X-API-Key` 携带**飞牛音乐客户端登录后生成的 token**（`music.db` 的 `user_token` 表），服务端校验 token 存在、关联用户未停用且未过期。
+- **在线音乐**：完全复用飞牛音乐 App 自身的登录态，proxy 透传官方接口所需请求头
+- **管理页**：复用飞牛网关登录，仅管理员可扫码与改配置
+- **移动端增强接口**：请求头 `X-API-Key` 携带飞牛音乐客户端登录后生成的 token（`music.db` 的 `user_token` 表），服务端校验 token 存在、关联用户未停用且未过期
 
 ```
 X-API-Key: <user_token.token>
 ```
 
-## 接口文档
+## 在线代理接口（接管官方 API）
+
+proxy 对飞牛音乐 App 暴露与官方后端一致的 `/music/api/v1/*` 路径：
+
+- 本地曲目与未改造的接口 → 原样透传到 `trim_music_upstream.socket`
+- 搜索、播放流、歌词、收藏、歌单、播放历史等接口 → 在官方语义上注入在线能力
+- 在线曲目 guid 形如 `online:netease:<song_id>`；本地每日推荐形如 `local:file:<sha1>`
+
+附加的管理 / 诊断接口（无鉴权，仅监听本机 socket）：
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /_ext/healthz` | 探活 + 官方后端与音源服务状态 |
+| `POST /_ext/cache/invalidate` | 清进程内搜索等缓存（管理页登录成功后会调用） |
+| `GET /_ext/quality` | 音质策略与客户端网络判定证据 |
+| `GET /_ext/localdaily` | 本地每日推荐排障快照 |
+| `GET /_ext/localfirst` | 本地优先命中统计 |
+| `GET /_ext/media-cache` / `DELETE /_ext/media-cache` | 播放缓存查询 / 清理 |
+| `GET /_ext/downloads` / `POST /_ext/downloads/{song_id}/retry` | 下载任务列表 / 重试 |
+| `GET /_ext/prefetch` | 预取统计 |
+| `GET /_ext/playstart` | 播放起步耗时记账（折叠 Range 续传） |
+| `GET /_ext/streammode` | 音频分发方式统计：302 直连 / NAS 中转 / 本地 |
+| `GET /_ext/failures` | 最近播放失败留证（阶段 + 原因 + 耗时） |
+| `GET /_ext/authorized` | 曲库目录在飞牛「应用授权目录」中的状态 |
+| `GET /_ext/playlists/preview` / `POST /_ext/playlists/warm` | 歌单清单预览 / 缓存预热 |
+| `GET /_ext/hls` | HLS 转码播放入口 |
+
+## 移动端增强接口（/music-enhance/）
 
 统一响应信封：
 
@@ -204,6 +313,7 @@ X-API-Key: <user_token.token>
 ```
 
 可选**客户端偏好参数**（服务端对 structured 歌词应用后返回）：
+
 - `convert`：简繁转换，`none`（默认）| `simplifiedToTraditional` | `traditionalToSimplified`
 - `removeBlankLines`：移除空行（默认 `false`）
 - `filterRules`：非歌词内容过滤规则数组，命中任一规则的行被删除
@@ -272,19 +382,37 @@ X-API-Key: <user_token.token>
   "results": [ { "guid": "...", "name": "AGA", "updated": true, "error": null } ] }
 ```
 
-## 配置
+### 增强服务环境变量
 
 | 环境变量 | 说明 | 默认 |
 | --- | --- | --- |
-| `SOCK_PATH` | unix socket 路径(nginx 代理用) | `/var/run/fnmusic_enhance.sock` |
-| `LOG_FILE` | 日志文件 | `/var/apps/FnMusicEnhance/var/app.log` |
+| `SOCK_PATH` | 增强接口 unix socket 路径（nginx 代理用） | `/var/run/fnmusic_enhance.sock` |
+| `LOG_FILE` | 日志文件 | `$PKGVAR/logs/enhance.log` |
 | `LYRIC_ROOT` | 歌词存放根目录 | `/var/apps/trim.music/meta/lyric` |
 | `COVER_ROOT` | 封面存放根目录 | `/var/apps/trim.music/meta/cover` |
 | `MUSIC_DB` | 飞牛音乐数据库 | `/usr/local/apps/@appdata/trim.music/db/music.db` |
 
+## 开发与测试
+
+测试全部使用 mock（网易云 / CDN / 官方后端），不联网：
+
+```bash
+uv venv .venv --python 3.12
+uv pip install -r app/proxy/requirements.txt -r app/musicbox-service/requirements.txt \
+    pytest pytest-asyncio
+.venv/bin/python -m pytest tests/proxy
+```
+
+目录速览：
+
+- `app/proxy/`：在线代理 + 管理页（FastAPI）；`app/proxy/run_proxy.sh` 负责 socket 接管
+- `app/musicbox-service/`：网易云音源服务（FastAPI，调用 NetEase-MusicBox CLI）
+- `app/server/`：移动端增强接口（标准库 HTTP 服务，v2 基线，功能保持不变）
+- `app/bin/`：生命周期脚本库（`setup.sh` 建环境与 `.env`；`start.sh` / `stop.sh` / `watchdog.sh` 编排进程）
+
 ## 构建 / 发布
 
-打标签 `v*`（或推 `main`）触发 GitHub Actions 自动打包 `.fpk` 并发布：
+推 `main` / `master`（或手动触发 workflow）由 GitHub Actions 打包并发布 `.fpk`：
 
 - 版本号从 `manifest` 的 `version` 字段读取
 - 产物：`FnMusicEnhance-<version>.fpk`
@@ -296,22 +424,29 @@ X-API-Key: <user_token.token>
 fnpack build --directory .
 ```
 
-> `fnpack.exe` 与 `__pycache__/` 已在 `.gitignore` 中排除。
+> `fnpack.exe`、`*.fpk`、`.venv*/`、`.pytest_cache/`、`dist/` 已在 `.gitignore` 中排除。
 
 ## 项目结构
 
 ```
 FnMusicEnhance/
 ├── app/
-│   ├── server/server.py      # 服务端（标准库 HTTP 服务）
-│   └── ui/config             # 桌面入口
+│   ├── proxy/                # 在线代理（socket 接管）+ 管理页 + 下载/缓存/预取
+│   ├── musicbox-service/     # 网易云音源服务（127.0.0.1:8770）
+│   ├── server/               # 移动端增强接口（/music-enhance/）
+│   ├── bin/                  # 生命周期脚本（setup/start/stop/status/watchdog...）
+│   ├── ui/                   # 桌面入口与图标
+│   ├── licenses/             # 第三方许可
+│   ├── netease_login.sh      # 命令行扫码登录辅助
+│   └── restore.sh            # socket 复位
 ├── cmd/
-│   ├── main                  # 启动 / 停止 / 状态
-│   └── *_init / *_callback   # 生命周期脚本
+│   ├── main                  # start / stop / status
+│   └── *_init / *_callback   # 安装、升级、卸载、配置生命周期
 ├── config/
-│   ├── privilege             # 运行用户（root，需读写 trim.music 数据）
-│   └── resource
-├── wizard/                   # 安装向导
+│   ├── privilege             # 运行用户（root，需接管 socket 与读写曲库）
+│   └── resource              # 申请 trim.file.sharedAccess 授权范围
+├── tests/proxy/              # 在线代理测试（pytest，全部 mock）
+├── wizard/                   # 安装向导（install / config / uninstall）
 ├── manifest                  # 应用元数据
 ├── ICON.PNG / ICON_256.PNG   # 应用图标
 └── .github/workflows/        # 自动打包发布

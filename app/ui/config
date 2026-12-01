@@ -1,3 +1,15 @@
 {
-  ".url": {}
+  ".url": {
+    "FnMusicEnhance.main": {
+      "title": "飞牛音乐增强",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/FnMusicEnhance",
+      "gatewaySocket": "ui.sock",
+      "url": "/app/FnMusicEnhance",
+      "allUsers": false,
+      "control": {"accessPerm": "editable"}
+    }
+  }
 }

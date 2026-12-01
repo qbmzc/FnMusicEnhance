@@ -10,3 +10,11 @@ fnpack.exe
 # 系统文件
 .DS_Store
 Thumbs.db
+
+# Local Python environments, test output and packages
+.venv*/
+.pytest_cache/
+dist/
+
+# 本地直接运行 proxy 时产生的播放缓存（正式运行在 $PKGVAR/app/media-cache）
+app/media-cache/

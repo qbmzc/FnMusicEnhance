@@ -1,12 +1,18 @@
 appname      = FnMusicEnhance
-version      = 2.0.1
+version      = 3.0.0
 display_name = 飞牛音乐增强
-desc         = 通过 nginx 提供飞牛音乐不存在的接口增强手机APP功能。
+desc         = 飞牛音乐增强：网易云在线搜索播放、扫码登录、每日推荐，以及文件夹浏览、歌词、封面和曲库元数据编辑。
 platform     = x86
 source       = thirdparty
 maintainer   = kuilei0926
 distributor  = kuilei0926
 
-install_dep_apps = trim.music
+install_dep_apps = trim.music:python312
+
+os_min_version = 1.1.3100
+desktop_uidir = ui
+desktop_applaunchname = FnMusicEnhance.main
+disable_authorization_path = false
+micro_app = true
 
 ctl_stop     = true
