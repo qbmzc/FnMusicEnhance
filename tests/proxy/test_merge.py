@@ -1581,7 +1581,7 @@ def test_favorite_track_list_merge(monkeypatch):
 
 
 def test_favorite_track_create_unwritable_fav_dir_safe():
-    """用例 6: create 时 fav 文件不可写（如路径指向不可写或非法路径）→ 不抛异常，返回仍 code:0（绝不能 500）。"""
+    """用例 6: create 时 fav 文件不可写（如路径指向不可写或非法路径）→ HTTP 仍为 200，但业务码非 0，不能谎报收藏成功。"""
     def upstream_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/music/api/v1/user/me":
             return httpx.Response(200, json={"code": 0, "msg": "ok", "data": {"guid": "user-a"}})
@@ -1612,7 +1612,7 @@ def test_favorite_track_create_unwritable_fav_dir_safe():
             json={"trackGUID": "online:kuwo:228908"},
         )
         assert resp.status_code == 200
-        assert resp.json()["code"] == 0
+        assert resp.json()["code"] != 0
 
 
 def test_favorite_track_list_upstream_unauthorized():

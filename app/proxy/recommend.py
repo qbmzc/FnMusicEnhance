@@ -104,32 +104,63 @@ def _atomic_write_json(path: str, payload: Any) -> bool:
 # === 在线播放历史（飞牛多用户隔离） ===
 
 
-def load_online_play_history(user_guid: str) -> list[dict]:
-    path = os.path.join(play_history_dir(), f"{_safe_user_name(user_guid)}.json")
-    if not os.path.exists(path):
-        return []
+def load_user_items(path: str, for_update: bool = False) -> list[dict]:
+    """读取按用户存放的条目文件（在线收藏 / 播放历史）。
+
+    展示用（默认）读不出来就当空。``for_update=True`` 供「读-改-写」使用，此时
+    绝不能把读失败当成空列表再写回去，否则用户的数据会被整份覆盖：
+    - 读不到文件（权限 / 磁盘故障）→ 抛 OSError，由调用方放弃本次修改；
+    - 内容已损坏 → 改名为 ``*.corrupt-<时间>`` 留存，再从空列表开始。
+    """
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict) and isinstance(data.get("items"), list):
-            return [x for x in data["items"] if isinstance(x, dict)]
-        if isinstance(data, list):
-            return [x for x in data if isinstance(x, dict)]
-    except Exception as e:
-        logger.warning("failed to load play history for %s: %s", user_guid, e)
+        raw = data.get("items") if isinstance(data, dict) else data
+        if not isinstance(raw, list):
+            raise ValueError("unexpected structure")
+        return [x for x in raw if isinstance(x, dict)]
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        logger.warning("failed to read %s: %s", path, e)
+        if for_update:
+            raise
+    except ValueError as e:
+        logger.error("用户数据文件已损坏 %s: %s", path, e)
+        if for_update:
+            kept = f"{path}.corrupt-{time.strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:4]}"
+            os.replace(path, kept)
+            logger.error("已保留损坏文件: %s", kept)
     return []
 
 
+def _play_history_path(user_guid: str) -> str:
+    return os.path.join(play_history_dir(), f"{_safe_user_name(user_guid)}.json")
+
+
+def load_online_play_history(user_guid: str, for_update: bool = False) -> list[dict]:
+    return load_user_items(_play_history_path(user_guid), for_update)
+
+
 def save_online_play_history(user_guid: str, items: list[dict]) -> bool:
-    path = os.path.join(play_history_dir(), f"{_safe_user_name(user_guid)}.json")
-    return _atomic_write_json(path, {"items": items[-500:]})
+    return _atomic_write_json(_play_history_path(user_guid), {"items": items[-500:]})
+
+
+def delete_online_plays(user_guid: str, guids: "set[str]") -> bool:
+    """从在线播放历史里移除指定曲目；本来就没有也算成功。"""
+    items = load_online_play_history(user_guid, for_update=True)
+    kept = [it for it in items if str(it.get("guid") or "") not in guids]
+    return len(kept) == len(items) or save_online_play_history(user_guid, kept)
 
 
 def record_online_play(user_guid: str, guid: str, track: dict | None = None) -> None:
     if not guid:
         return
     now = int(time.time())
-    items = load_online_play_history(user_guid)
+    try:
+        items = load_online_play_history(user_guid, for_update=True)
+    except OSError:
+        return
     items = [it for it in items if it.get("guid") != guid]
     snapshot = dict(track or {})
     snapshot.setdefault("guid", guid)

@@ -31,6 +31,9 @@ def _reset_singleton_state(tmp_path, monkeypatch):
     monkeypatch.setitem(proxy_app.CONF, "cache_dir", str(tmp_path / "cache"))
     monkeypatch.setitem(proxy_app.CONF, "fav_dir", str(tmp_path / "online-favorites"))
     monkeypatch.setenv("FNMUSIC_HOME", str(tmp_path))
+    # 出流类用例大多不模拟 /user/me；鉴权本身由 test_online_safety.py 打开开关专门覆盖
+    monkeypatch.setenv("FNMUSIC_STREAM_AUTH", "false")
+    proxy_app._STREAM_AUTH_CACHE.clear()
     monkeypatch.setenv("FNMUSIC_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("FNMUSIC_RECOMMEND_DIR", str(tmp_path / "recommend-cache"))
     monkeypatch.setenv("FNMUSIC_PLAY_HISTORY_DIR", str(tmp_path / "play-history"))

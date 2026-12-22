@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
+import hashlib
 import json
 import logging
 import os
@@ -2318,6 +2319,18 @@ async def lifespan(fastapi_app: FastAPI):
 app = FastAPI(title="fnmusic-ext", lifespan=lifespan)
 
 
+@app.exception_handler(httpx.HTTPError)
+async def _backend_unavailable(request: Request, exc: httpx.HTTPError):
+    """官方后端重启 / 超时时统一回 502 / 504，与 forward_to_upstream 一致。"""
+    timed_out = isinstance(exc, httpx.TimeoutException)
+    logger.warning("backend request failed %s %s: %s: %s", request.method, request.url.path,
+                   type(exc).__name__, exc)
+    code = 504 if timed_out else 502
+    return JSONResponse(status_code=code, content={
+        "code": code, "msg": "upstream timeout" if timed_out else "upstream unavailable",
+        "data": None})
+
+
 @app.get("/_ext/healthz")
 async def ext_healthz(request: Request):
     upstream_client = get_upstream_client(request.app)
@@ -2841,9 +2854,17 @@ async def search_track(request: Request):
         for t in (agg_task, search_task):
             if t is not None and not t.done():
                 t.cancel()
+        # 被取消的条目永远是空的，留在缓存里会让恢复后的搜索继续没有在线结果
+        if entry is not None and agg_task is not None and not agg_task.done() \
+                and _SEARCH_CACHE.get(keyword) is entry:
+            _SEARCH_CACHE.pop(keyword, None)
 
     req = upstream_client.build_request("GET", url_path, headers=headers)
-    upstream_resp = await upstream_client.send(req)
+    try:
+        upstream_resp = await upstream_client.send(req)
+    except httpx.HTTPError:
+        _drop_pending()
+        raise
 
     resp_headers = filter_headers(upstream_resp.headers, exclude_keys={"content-length", "content-encoding"})
 
@@ -2982,7 +3003,11 @@ async def search_suggest(request: Request):
             netease_task.cancel()
 
     req = upstream_client.build_request("GET", url_path, headers=headers)
-    upstream_resp = await upstream_client.send(req)
+    try:
+        upstream_resp = await upstream_client.send(req)
+    except httpx.HTTPError:
+        _drop_task()
+        raise
     resp_headers = filter_headers(upstream_resp.headers, exclude_keys={"content-length", "content-encoding"})
 
     if upstream_resp.status_code != 200:
@@ -3446,6 +3471,11 @@ def get_cdn_client(app: FastAPI) -> httpx.AsyncClient:
 async def stream_track(request: Request):
     started = time.monotonic()
     guid = extract_guid(request)
+
+    if is_online_guid(guid) or str(guid or "").startswith("local:file:"):
+        denied = await _deny_unauthenticated_stream(request)
+        if denied is not None:
+            return denied
 
     # 本地每日推荐的曲目（guid 形如 local:file:<sha1>）：直接从磁盘读文件。
     # 必须放在「非 online guid 直通官方后端」分支**之前**——local:file: 不带
@@ -4919,20 +4949,8 @@ def user_fav_path(user_guid: str) -> str:
     return os.path.join(fav_dir, f"{safe_name}.json")
 
 
-def load_online_favorites(user_guid: str) -> list[dict]:
-    path = user_fav_path(user_guid)
-    if not os.path.exists(path):
-        return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get("items"), list):
-                return data["items"]
-            if isinstance(data, list):
-                return data
-    except Exception as e:
-        logger.warning("Failed to load online favorites for %s from %s: %s", user_guid, path, e)
-    return []
+def load_online_favorites(user_guid: str, for_update: bool = False) -> list[dict]:
+    return dailyrec.load_user_items(user_fav_path(user_guid), for_update)
 
 
 def save_online_favorites(user_guid: str, items: list[dict]) -> bool:
@@ -5174,50 +5192,108 @@ async def _history_track_snapshot(request: Request, guid: str) -> dict:
     return _history_track_with_cache(guid, info=info)
 
 
+def _auth_unavailable() -> JSONResponse:
+    return JSONResponse(status_code=503, content={
+        "code": 503, "msg": "暂时无法确认登录状态，请稍后重试", "data": None})
+
+
 async def _probe_upstream_auth(request: Request, client: httpx.AsyncClient) -> tuple[bool, str, Response | None]:
     """向上游探测用户是否已登录。复用当前请求 headers。
     返回 (is_authed, user_guid, error_response)。
+
+    只有官方后端明确确认时才算已登录。探测失败（超时 / 5xx / 无法解析）返回 503，
+    不能放行：否则后端一抖动，未确认身份的请求就能写入共用收藏。
     """
     headers = copy_incoming_headers(request)
     try:
-        probe_req = client.build_request("GET", "/music/api/v1/user/me", headers=headers)
+        probe_req = client.build_request("GET", "/music/api/v1/user/me", headers=headers,
+                                         timeout=8.0)
         probe_resp = await client.send(probe_req)
-        resp_headers = filter_headers(probe_resp.headers, exclude_keys={"content-length", "content-encoding"})
+    except httpx.HTTPError as e:
+        logger.warning("Upstream auth probe failed: %s: %s", type(e).__name__, e)
+        return False, "", _auth_unavailable()
 
-        if probe_resp.status_code == 401:
-            return False, "", Response(
-                content=probe_resp.content,
-                status_code=401,
-                headers=resp_headers,
-                media_type=probe_resp.headers.get("content-type"),
-            )
+    resp_headers = filter_headers(probe_resp.headers, exclude_keys={"content-length", "content-encoding"})
+    if probe_resp.status_code in (401, 403):
+        return False, "", Response(
+            content=probe_resp.content,
+            status_code=probe_resp.status_code,
+            headers=resp_headers,
+            media_type=probe_resp.headers.get("content-type"),
+        )
+    if probe_resp.status_code != 200:
+        logger.warning("Upstream auth probe returned HTTP %s", probe_resp.status_code)
+        return False, "", _auth_unavailable()
+    try:
+        probe_json = probe_resp.json()
+    except ValueError as e:
+        logger.warning("Failed to parse user/me json response: %s", e)
+        return False, "", _auth_unavailable()
+    if not isinstance(probe_json, dict):
+        return False, "", _auth_unavailable()
+    if probe_json.get("code") != 0:
+        return False, "", JSONResponse(content=probe_json, status_code=200, headers=resp_headers)
+    data = probe_json.get("data")
+    if isinstance(data, dict) and data.get("guid"):
+        return True, str(data["guid"]), None
+    logger.warning("user/me response missing data.guid, falling back to 'shared'")
+    return True, "shared", None
 
-        if probe_resp.status_code == 200:
-            try:
-                probe_json = probe_resp.json()
-                if isinstance(probe_json, dict) and probe_json.get("code") == 99999:
-                    return False, "", JSONResponse(
-                        content=probe_json,
-                        status_code=200,
-                        headers=resp_headers,
-                    )
-                if isinstance(probe_json, dict) and probe_json.get("code") == 0:
-                    data = probe_json.get("data")
-                    if isinstance(data, dict) and data.get("guid"):
-                        return True, str(data["guid"]), None
-                    logger.warning("user/me response missing data.guid, falling back to 'shared': %s", probe_json)
-                    return True, "shared", None
-            except Exception as e:
-                logger.warning("Failed to parse user/me json response: %s", e)
-                return True, "shared", None
-            return True, "shared", None
 
-        # 其他非 200/401 状态码，上游异常
-        return True, "shared", None
-    except Exception as e:
-        logger.warning("Upstream auth probe failed: %s", e)
-        # 探测异常时保守放行
-        return True, "shared", None
+# 播放鉴权：一首歌会连发十几个 Range 请求，确认过的凭据短暂缓存，避免每次都问后端
+_STREAM_AUTH_CACHE: dict[str, float] = {}
+_STREAM_AUTH_TTL_S = 60.0
+# 官方后端重启期间，近期确认过的凭据继续有效，不打断正在播放的歌
+_STREAM_AUTH_STALE_S = 1800.0
+
+
+def stream_auth_enabled() -> bool:
+    return _flag("FNMUSIC_STREAM_AUTH", "true")
+
+
+async def _deny_unauthenticated_stream(request: Request) -> Response | None:
+    """由扩展自己出流的曲目（在线 / 本地日推）必须先确认登录；放行返回 None。
+
+    普通本地曲目直通官方后端，由它自己校验，不经过这里。
+    """
+    if not stream_auth_enabled():
+        return None
+    raw = "\n".join(request.headers.get(k) or "" for k in
+                    ("cookie", "authorization", "x-trim-music-temp-token"))
+    key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    confirmed = _STREAM_AUTH_CACHE.get(key)
+    if confirmed is not None and now - confirmed < _STREAM_AUTH_TTL_S:
+        return None
+    is_authed, _user, resp = await _probe_upstream_auth(
+        request, get_upstream_client(request.app))
+    if is_authed:
+        _STREAM_AUTH_CACHE.pop(key, None)
+        _STREAM_AUTH_CACHE[key] = now
+        while len(_STREAM_AUTH_CACHE) > 256:
+            _STREAM_AUTH_CACHE.pop(next(iter(_STREAM_AUTH_CACHE)))
+        return None
+    if resp is not None and resp.status_code == 503:
+        if confirmed is not None and now - confirmed < _STREAM_AUTH_STALE_S:
+            return None
+        return resp
+    _STREAM_AUTH_CACHE.pop(key, None)
+    logger.info("stream rejected: 未登录")
+    return JSONResponse(status_code=401, content={
+        "code": 99999, "msg": "INVALID TOKEN", "data": None})
+
+
+def _is_first_page(request: Request) -> bool:
+    """在线条目只并入第一页；后续页只返回官方数据，否则每翻一页都会重复一遍。"""
+    try:
+        return int(request.query_params.get("page") or 1) <= 1
+    except ValueError:
+        return True
+
+
+def _store_failed(what: str) -> JSONResponse:
+    return JSONResponse(content={"code": 500, "msg": f"{what}保存失败，请检查 NAS 磁盘空间与权限",
+                                 "data": None})
 
 
 @app.post("/music/api/v1/favorite-track/create")
@@ -5249,7 +5325,7 @@ async def favorite_track_create(request: Request):
 
     async with _FAV_LOCK:
         try:
-            items = load_online_favorites(user_guid)
+            items = load_online_favorites(user_guid, for_update=True)
             # 查重
             idx = next((i for i, it in enumerate(items) if it.get("guid") == guid), None)
             if idx is not None:
@@ -5261,9 +5337,12 @@ async def favorite_track_create(request: Request):
                     "createdAt": now,
                     "track": track_obj,
                 })
-            save_online_favorites(user_guid, items)
+            saved = save_online_favorites(user_guid, items)
         except Exception as e:
             logger.warning("Error updating online favorites for user %s: %s", user_guid, e)
+            saved = False
+    if not saved:
+        return _store_failed("收藏")
 
     # 2) 收藏同步回网易云（加红心）+ 3) 归档下载。两者都只能尽力而为：
     #    本地收藏已经写成功了，任何一步失败都不该让这个接口报错——
@@ -5356,11 +5435,14 @@ async def favorite_track_delete(request: Request):
 
     async with _FAV_LOCK:
         try:
-            items = load_online_favorites(user_guid)
+            items = load_online_favorites(user_guid, for_update=True)
             items = [it for it in items if it.get("guid") != guid]
-            save_online_favorites(user_guid, items)
+            saved = save_online_favorites(user_guid, items)
         except Exception as e:
             logger.warning("Error deleting from online favorites for user %s: %s", user_guid, e)
+            saved = False
+    if not saved:
+        return _store_failed("收藏")
 
     # 取消收藏同步撤销网易云红心（用户选的口径是双向同步）。
     # 归档文件不删：那是用户主动要求下载到自定义目录的资产，取消收藏不等于要删文件。
@@ -5405,9 +5487,11 @@ async def favorite_track_list(request: Request):
     if not isinstance(upstream_json, dict) or upstream_json.get("code") != 0:
         return JSONResponse(content=upstream_json, status_code=upstream_resp.status_code, headers=resp_headers)
 
-    # 探测当前用户身份
+    # 探测当前用户身份；确认不了时只返回官方列表
     is_authed, user_guid, auth_resp = await _probe_upstream_auth(request, upstream_client)
     if not is_authed and auth_resp is not None:
+        if auth_resp.status_code == 503:
+            return JSONResponse(content=upstream_json, headers=resp_headers)
         return auth_resp
 
     # 成功获取官方列表，合并本地在线收藏
@@ -5451,7 +5535,7 @@ async def favorite_track_list(request: Request):
             if g:
                 online_tracks.append(build_favorite_track_obj(g, created_at=it.get("createdAt")))
 
-    data["list"] = official_list + online_tracks
+    data["list"] = official_list + (online_tracks if _is_first_page(request) else [])
     data["total"] = official_total + len(online_tracks)
 
     return JSONResponse(content=upstream_json, status_code=upstream_resp.status_code, headers=resp_headers)
@@ -5921,7 +6005,9 @@ async def playlist_list(request: Request):
 
     is_authed, user_guid, auth_resp = await _probe_upstream_auth(request, upstream_client)
     if not is_authed:
-        return auth_resp or JSONResponse(content=envelope, headers=headers)
+        if auth_resp is not None and auth_resp.status_code != 503:
+            return auth_resp
+        return JSONResponse(content=envelope, headers=headers)
 
     try:
         bundle = await _peek_daily_bundle(request, user_guid)
@@ -6380,7 +6466,9 @@ async def play_history_list(request: Request):
 
     is_authed, user_guid, auth_resp = await _probe_upstream_auth(request, upstream_client)
     if not is_authed:
-        return auth_resp or JSONResponse(content=envelope, headers=headers)
+        if auth_resp is not None and auth_resp.status_code != 503:
+            return auth_resp
+        return JSONResponse(content=envelope, headers=headers)
 
     data = envelope.get("data")
     if not isinstance(data, dict):
@@ -6393,7 +6481,8 @@ async def play_history_list(request: Request):
 
     async with _HISTORY_LOCK:
         online_items = dailyrec.load_online_play_history(user_guid)
-    online_items = await _repair_online_history(request, user_guid, online_items)
+    if _is_first_page(request):
+        online_items = await _repair_online_history(request, user_guid, online_items)
     online_tracks = []
     for it in reversed(online_items):
         guid = str(it.get("guid") or "")
@@ -6404,14 +6493,53 @@ async def play_history_list(request: Request):
         obj["isFavorite"] = False
         online_tracks.append(obj)
 
-    seen = {str(x.get("guid")) for x in official if isinstance(x, dict)}
-    merged_online = [t for t in online_tracks if t.get("guid") not in seen]
-    data["list"] = merged_online + official
+    # 官方历史不含 online: 曲目，两边不会重复；总数每页保持一致，客户端据此判断是否到底
+    data["list"] = (online_tracks if _is_first_page(request) else []) + official
     official_total = data.get("total")
     if not isinstance(official_total, int):
         official_total = len(official)
-    data["total"] = official_total + len(merged_online)
+    data["total"] = official_total + len(online_tracks)
     return JSONResponse(content=envelope, headers=headers)
+
+
+@app.post("/music/api/v1/play-history/delete")
+async def play_history_delete(request: Request):
+    """移出最近播放：在线曲目删本地记录，其余转交官方后端。"""
+    upstream_client = get_upstream_client(request.app)
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    guids = body.get("trackGUIDs") if isinstance(body, dict) else None
+    online = {g for g in guids if isinstance(g, str) and is_online_guid(g)} \
+        if isinstance(guids, list) else set()
+    if not online:
+        return await forward_to_upstream(request, upstream_client)
+
+    is_authed, user_guid, auth_resp = await _probe_upstream_auth(request, upstream_client)
+    if not is_authed:
+        return auth_resp or _auth_unavailable()
+
+    rest = [g for g in guids if g not in online]
+    official_resp: Response | None = None
+    if rest:
+        resp = await upstream_client.send(upstream_client.build_request(
+            "POST", request.url.path, headers=copy_incoming_headers(request),
+            content=json.dumps({**body, "trackGUIDs": rest}).encode("utf-8")))
+        official_resp = Response(
+            content=resp.content, status_code=resp.status_code,
+            headers=filter_headers(resp.headers, exclude_keys={"content-length", "content-encoding"}),
+            media_type=resp.headers.get("content-type"))
+
+    async with _HISTORY_LOCK:
+        try:
+            deleted = dailyrec.delete_online_plays(user_guid, online)
+        except OSError as e:
+            logger.warning("delete online history failed for %s: %s", user_guid, e)
+            deleted = False
+    if not deleted:
+        return _store_failed("播放历史")
+    return official_resp or JSONResponse(content={"code": 0, "msg": "", "data": None})
 
 
 @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
