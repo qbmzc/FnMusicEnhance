@@ -336,7 +336,7 @@ proxy 对飞牛音乐 App 暴露与官方后端一致的 `/music/api/v1/*` 路�
 
 ### POST /music/api/v1/match/batch
 
-**批量匹配**（服务端全自动处理）：为一批歌曲自动搜索 → 取首个候选（autoConfirm）→ 自动写入歌手 / 歌词 / 专辑 / 封面 / 曲目元数据。
+**批量匹配**（服务端全自动处理）：为一批歌曲自动搜索 → 校验标题 / 歌手 / 版本（Live、伴奏、DJ、Remix 等）/ 时长是否为同一首歌 → 自动写入歌手 / 歌词 / 专辑 / 封面 / 曲目元数据。
 
 **请求体**：
 
@@ -353,8 +353,9 @@ proxy 对飞牛音乐 App 暴露与官方后端一致的 `/music/api/v1/*` 路�
 
 - `songs[].guid` 必填；`filePath` 供 `preferFilename` 时构造关键词
 - `wants`：要匹配的字段（默认 `["title","artist","album"]`；`cover`/`lyrics` 额外处理）
-- `writeMode`：`fill`（仅空值）/ `overwrite`
-- 服务端处理：歌手/专辑按名字查库幂等（不存在自动创建）、重建 `track_artist`、歌词重新计算 `stored_guid`（删除旧文件）、封面下载后重新计算 `cover_guid`（删除旧文件）
+- `writeMode`：`fill`（仅空值，歌手 / 歌词 / 封面同样只在缺失时写入）/ `overwrite`
+- 没有可信候选时返回 `matched: false` 且不写入任何数据，`error` 会说明最接近的候选及拒绝原因
+- 服务端处理：歌手按名字、专辑按名字 + 歌手查库幂等（不存在自动创建）、重建 `track_artist`、歌词重新计算 `stored_guid`（删除旧文件）、封面下载后重新计算 `cover_guid`（删除旧文件）
 
 **响应** `data`：
 

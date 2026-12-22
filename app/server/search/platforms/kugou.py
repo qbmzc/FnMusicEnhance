@@ -194,7 +194,7 @@ def _map_song(item):
         "album": _first(item, ["AlbumName", "album_name", "albumname"], ""),
         "duration": duration_ms,
         "date": _first(item, ["PublishDate", "publish_date", "release_date"], ""),
-        "trackNumber": str(_first(item, ["album_audio_id", "AudioId"], "")),
+        "trackNumber": "",  # 搜索接口只有音频 ID，不提供专辑内序号
         "discNumber": "",
         "picUrl": _normalize_image(cover),
         "fields": {},

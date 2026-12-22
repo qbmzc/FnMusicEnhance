@@ -3,10 +3,11 @@
 """
 match - 批量匹配（服务端全自动处理）。
 
-流程（对齐 App 端 batch_match）：搜索取首个候选（autoConfirm）→ 自动写入
-歌手 / 歌词 / 专辑 / 封面：
+流程：搜索 → 校验候选与本地歌曲是否同一录音（search.verify）→ 取最佳候选
+自动写入歌手 / 歌词 / 专辑 / 封面；没有可信候选则不写入。writeMode=fill 时
+所有字段（含歌手 / 歌词 / 封面）只补空缺：
 - 歌手：按名字查库，不存在自动创建（幂等）
-- 专辑：按名字查库，不存在自动创建（幂等）
+- 专辑：按名字 + 歌手查库，不存在自动创建（幂等）
 - 曲目：更新 title / album_id / year / track_no / disc_no，重建 track_artist
 - 歌词：重新计算 stored_guid（新文件），删除旧歌词文件，更新 lyric 表
 - 封面：下载候选封面（浏览器 UA），重新计算 cover_guid（新文件），删除旧封面
@@ -19,7 +20,7 @@ import sqlite3
 import tempfile
 import uuid
 
-from search import aggregate
+from search import aggregate, verify
 from search.lyric_tools import apply_lyric_options
 from search.sources import SOURCE_REGISTRY
 
@@ -102,16 +103,48 @@ def _resolve_artists(conn, artist_names, separator="/"):
     return ids
 
 
-def _resolve_album(conn, album_name, artist_ids):
+def _find_album(conn, name, artist_ids, current_album_id=None):
+    """按 名称 + 歌手 查找已有专辑；同名但歌手不同的专辑不视为同一张。"""
+    ids = [r[0] for r in conn.execute(
+        "SELECT id FROM album WHERE name = ? ORDER BY id", (name,)).fetchall()]
+    if not ids:
+        return None
+    if current_album_id in ids:
+        return current_album_id
+    if not artist_ids:
+        # 没有歌手信息：只有唯一同名专辑时才能确定
+        return ids[0] if len(ids) == 1 else None
+    wanted = set(artist_ids)
+    fallback = None
+    for album_id in ids:
+        owners = conn.execute(
+            "SELECT ar.id, ar.name FROM album_artist aa "
+            "JOIN artist ar ON ar.id = aa.artist_id WHERE aa.album_id = ?",
+            (album_id,),
+        ).fetchall()
+        if wanted & {r[0] for r in owners}:
+            return album_id
+        various = any(verify.norm(r[1]) in verify.VARIOUS_ARTISTS for r in owners)
+        if fallback is None and (various or not owners):
+            tracks = conn.execute(
+                "SELECT DISTINCT ta.artist_id FROM track t "
+                "JOIN track_artist ta ON ta.track_id = t.id WHERE t.album_id = ?",
+                (album_id,),
+            ).fetchall()
+            # 合辑，或未登记专辑歌手但已收录该歌手（或还没有曲目）的专辑
+            if various or not tracks or wanted & {r[0] for r in tracks}:
+                fallback = album_id
+    return fallback
+
+
+def _resolve_album(conn, album_name, artist_ids, current_album_id=None):
     """把匹配到的专辑名解析为 album id（不存在自动创建 + album_artist 关联）。"""
     name = (album_name or "").strip()
     if not name:
         return None
-    row = conn.execute(
-        "SELECT id FROM album WHERE name = ? LIMIT 1", (name,)
-    ).fetchone()
-    if row:
-        return row[0]
+    existing = _find_album(conn, name, artist_ids, current_album_id)
+    if existing is not None:
+        return existing
     aid = _next_id(conn, "album")
     conn.execute(
         "INSERT INTO album (id, guid, name, name_latin_full, metadata_mode, "
@@ -371,34 +404,43 @@ def _download_image(url, timeout=15):
 # 歌词获取（带客户端偏好）
 # ---------------------------------------------------------------------------
 
-def _fetch_lyrics(candidate, song, lyric_options, sources):
-    """获取候选歌词（LRC 文本）。先候选平台，再遍历 sources。"""
-    convert = (lyric_options or {}).get("convert", "none")
-    remove_blank = bool((lyric_options or {}).get("removeBlankLines", False))
-    filter_rules = (lyric_options or {}).get("filterRules") or None
-    title = song.get("title") or candidate.get("title") or ""
-    artist = song.get("artist") or candidate.get("artist") or ""
-    album = song.get("album") or candidate.get("album") or ""
-    duration = int(song.get("duration") or candidate.get("duration") or 0)
-    internal = candidate.get("internal")
-    song_obj = {
-        "songId": str(candidate.get("id") or ""),
-        "id": str(candidate.get("id") or ""),
-        "title": title,
-        "artist": artist,
-        "album": album,
-        "duration": duration,
-        "internal": internal if isinstance(internal, dict) else {},
-    }
-    platforms = []
-    if candidate.get("_platform"):
-        platforms.append(candidate["_platform"])
-    platforms += [s for s in sources if s != candidate.get("_platform")]
-    for platform in platforms:
+def _fetch_lyrics(candidate, song, lyric_options, sources, verified=None,
+                  references=None):
+    """获取候选歌词（LRC 文本）。先候选平台，再遍历 sources。
+
+    各平台歌曲 id 互不通用：其他平台必须使用该平台自己的、已通过校验的候选。
+    """
+    options = lyric_options or {}
+    convert = options.get("convert", "none")
+    remove_blank = bool(options.get("removeBlankLines", False))
+    filter_rules = options.get("filterRules") or None
+    by_platform = {}
+    for item in verified or []:
+        by_platform.setdefault(item.get("_platform"), item)
+    own = candidate.get("_platform")
+    by_platform[own] = candidate
+    references = references or [song]
+    for platform in [own] + [s for s in sources if s != own]:
+        cand = by_platform.get(platform)
+        if cand is None:
+            keyword = build_keyword(candidate)
+            cand = _best_in_source(keyword, platform, references, ())[0]
+        if not cand or not cand.get("id"):
+            continue
+        internal = cand.get("internal")
+        song_obj = {
+            "songId": str(cand["id"]),
+            "id": str(cand["id"]),
+            "title": cand.get("title") or "",
+            "artist": cand.get("artist") or "",
+            "album": cand.get("album") or "",
+            "duration": int(cand.get("duration") or song.get("duration") or 0),
+            "internal": internal if isinstance(internal, dict) else {},
+        }
         d = aggregate.get_lyrics(
             platform, song_obj,
             convert=convert, remove_blank_lines=remove_blank,
-            filter_rules=filter_rules,
+            filter_rules=filter_rules, search_fallback=False,
         )
         if d and d.get("original"):
             text = _lines_to_plain_lrc(d["original"])
@@ -438,80 +480,127 @@ def _lines_to_plain_lrc(lines):
 # ---------------------------------------------------------------------------
 
 def _candidate_complete(item, wants):
-    """候选是否满足 wants 要求的字段（都非空）。"""
+    """候选是否满足 wants 要求的字段（都非空）。歌词不在搜索结果中，不参与判断。"""
     key_map = {"cover": "picUrl", "year": "date"}
     for field in wants:
+        if field == "lyrics":
+            continue
         key = key_map.get(field, field)
         if not item.get(key):
             return False
     return True
 
 
-def _search_first_complete(keyword, sources, wants, page_size=5, timeout=8):
-    """逐平台搜索：第一个候选字段齐全（wants 都非空）即返回，**不再请求后续源**。
+def _song_references(song, prefer_filename):
+    """用于校验候选的本地信息。文件名优先时以文件名为准，忽略内置标签。"""
+    if prefer_filename and song.get("filePath"):
+        return verify.references_from_filename(build_keyword(song, True), song)
+    return [song]
 
-    第一源数据齐全时只请求第一源；缺字段才请求第二源（多源补充）。
-    返回 (candidate, all_flat)；无齐全候选时 candidate 为 None（all_flat 供补充）。
+
+def _best_in_source(keyword, platform, references, wants, page_size=10,
+                    timeout=8):
+    """搜索单个平台，返回 (最佳可信候选或 None, 最接近的被拒候选说明)。
+
+    字段齐全只用于同分时的取舍，不能让错误的歌胜过正确的歌。
     """
-    all_flat = []
-    for platform in sources:
-        groups, _total = aggregate.search_songs(
-            keyword, [platform], page=1, page_size=page_size, timeout=timeout
-        )
-        items = []
-        for g in groups:
-            for item in g.get("items") or []:
-                item = dict(item)
-                item["_platform"] = g["pluginId"]
-                items.append(item)
-        all_flat.extend(items)
-        for item in items:
-            if _candidate_complete(item, wants):
-                return item, all_flat  # 第一源齐全即停，不请求后续源
-    return None, all_flat
+    groups, _total = aggregate.search_songs(
+        keyword, [platform], page=1, page_size=page_size, timeout=timeout
+    )
+    best, best_rank, rejected = None, None, ""
+    for group in groups:
+        for raw in group.get("items") or []:
+            score, reason = verify.best_score(references, raw)
+            if not score:
+                rejected = rejected or "%s — %s（%s）" % (
+                    raw.get("title") or "", raw.get("artist") or "", reason)
+                continue
+            rank = (round(score, 2), _candidate_complete(raw, wants))
+            if best_rank is None or rank > best_rank:
+                best, best_rank = dict(raw, _platform=group["pluginId"]), rank
+    return best, rejected
 
 
-def _complement_candidate(flat, wants):
-    """从多平台候选合并出一个最完整的候选。
+def _search_verified(keyword, references, sources, wants):
+    """按平台顺序搜索可信候选，首个字段齐全的即停。
 
-    - 取第一个候选为基准；
-    - **title/artist 本身缺失**时，从后续候选补（无法用缺失字段匹配）；
-    - 其余字段（album/封面/年份/序号等）缺失时，**候选必须 标题+歌手 与基准
-      完全一致（同一首歌）**才补充，避免补到不同版本/歌曲。
+    返回 (verified, rejected)；verified 每平台至多一个，保持平台顺序。
     """
-    if not flat:
-        return None
-    base = dict(flat[0])
-    field_map = {
-        "album": "album",
-        "cover": "picUrl",
-        "year": "date",
-        "trackNumber": "trackNumber",
-        "discNumber": "discNumber",
-    }
-    # 1) 先补 title / artist 本身（base 缺失时，从后续候选找有值的）
-    for field in ("title", "artist"):
-        if field not in wants or base.get(field):
-            continue
-        for cand in flat[1:]:
-            if cand.get(field):
-                base[field] = cand[field]
+    rejected = ""
+    keywords = [keyword]
+    ref = references[0]
+    main_artist = next(iter(re.split(r"[/、,;&]", str(ref.get("artist") or ""))), "")
+    retry = build_keyword({"title": verify.search_title(ref.get("title")),
+                           "artist": main_artist.strip()})
+    if retry and retry != keyword:
+        keywords.append(retry)
+    for kw in keywords:
+        verified = []
+        for platform in sources:
+            best, reason = _best_in_source(kw, platform, references, wants)
+            rejected = rejected or reason
+            if best is None:
+                continue
+            verified.append(best)
+            if _candidate_complete(_complement_candidate(verified, wants), wants):
                 break
-    # 2) 其余字段：候选必须 标题+歌手 与 base 完全一致（同一首歌）才补充
-    base_title = (base.get("title") or "").strip()
-    base_artist = (base.get("artist") or "").strip()
-    for field, key in field_map.items():
+        if verified:
+            return verified, rejected
+    return [], rejected
+
+
+def _complement_candidate(verified, wants):
+    """以首个可信候选为基准，用其他平台的同一首歌补齐缺失字段。
+
+    封面 / 年份 / 序号属于具体专辑，专辑不同的候选不能用来补。
+    """
+    if not verified:
+        return None
+    base = dict(verified[0])
+    same_song = [
+        c for c in verified[1:]
+        if verify.evaluate(base, c)[0]
+    ]
+    if "album" in wants and not base.get("album"):
+        base["album"] = next((c["album"] for c in same_song if c.get("album")), "")
+    base_album = verify.norm(base.get("album"))
+    for field, key in (("cover", "picUrl"), ("year", "date"),
+                       ("trackNumber", "trackNumber"), ("discNumber", "discNumber")):
         if field not in wants or base.get(key):
             continue
-        for cand in flat[1:]:
-            if (cand.get("title") or "").strip() != base_title:
-                continue
-            if (cand.get("artist") or "").strip() != base_artist:
-                continue
-            if cand.get(key):
+        for cand in same_song:
+            if cand.get(key) and base_album and \
+                    verify.norm(cand.get("album")) == base_album:
                 base[key] = cand[key]
                 break
     return base
+
+
+def _track_artists(conn, track_id):
+    """曲目当前歌手 [(id, name)]，忽略“未知歌手”之类的占位。"""
+    rows = conn.execute(
+        "SELECT ar.id, ar.name FROM track_artist ta "
+        "JOIN artist ar ON ar.id = ta.artist_id "
+        "WHERE ta.track_id = ? ORDER BY ta.artist_order",
+        (track_id,),
+    ).fetchall()
+    return [(r[0], r[1]) for r in rows if verify.artist_set(r[1])]
+
+
+def _has_lyrics(conn, track_id):
+    """曲目是否已有非空歌词文件。"""
+    row = conn.execute(
+        "SELECT stored_guid FROM lyric WHERE track_id = ? LIMIT 1", (track_id,)
+    ).fetchone()
+    guid = str(row[0]) if row and row[0] else ""
+    if not GUID_RE.match(guid):
+        return False
+    try:
+        return os.path.getsize(os.path.join(LYRIC_ROOT, guid[:2], guid)) > 0
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # 无法确认时按已有处理，避免覆盖
 
 
 def _match_one(conn, song, sources, lyric_options, wants, write_mode,
@@ -526,13 +615,18 @@ def _match_one(conn, song, sources, lyric_options, wants, write_mode,
 
     conn.row_factory = sqlite3.Row
     trow = conn.execute(
-        "SELECT id, title, album_id, cover_guid, year, disc_no, track_no "
+        "SELECT id, title, album_id, cover_guid, year, disc_no, track_no, duration_ms "
         "FROM track WHERE guid = ? LIMIT 1",
         (guid,),
     ).fetchone()
     if not trow:
         result["error"] = "未找到曲目"
         return result
+
+    overwrite = write_mode == "overwrite"
+    song = dict(song)
+    if trow["duration_ms"]:
+        song["duration"] = trow["duration_ms"]
 
     # prefer_filename 且未传 filePath：从 DB 取音频文件路径（构造关键词用）
     if prefer_filename and not song.get("filePath"):
@@ -543,37 +637,41 @@ def _match_one(conn, song, sources, lyric_options, wants, write_mode,
             (guid,),
         ).fetchone()
         if path_row and path_row[0]:
-            song = dict(song)
             song["filePath"] = path_row[0]
 
-    # 关键词 + 搜索（逐平台：第一源候选字段齐全即停，不请求后续源）
+    # 关键词 + 搜索（逐平台：第一源可信候选字段齐全即停，不请求后续源）
     keyword = build_keyword(song, prefer_filename)
     if not keyword:
         result["error"] = "无匹配关键词"
         return result
-    candidate, flat = _search_first_complete(keyword, sources, wants)
+    references = _song_references(song, prefer_filename)
+    verified, rejected = _search_verified(
+        keyword, references, sources, wants)
+    candidate = _complement_candidate(verified, wants)
     if candidate is None:
-        # 无单源齐全候选：多源补充（缺失字段从后续平台补）
-        candidate = _complement_candidate(flat, wants)
-    if candidate is None:
-        result["error"] = "未匹配到候选"
+        result["error"] = (
+            "未找到可信匹配，最接近：" + rejected if rejected else "未匹配到候选")
         return result
 
     result["matchedTitle"] = candidate.get("title") or ""
     result["matchedArtist"] = candidate.get("artist") or ""
     result["matchedAlbum"] = candidate.get("album") or ""
 
-    overwrite = write_mode == "overwrite"
-
-    # 歌手解析
+    # 歌手解析（填充模式下已有歌手则保留）
+    current_artists = _track_artists(conn, trow["id"])
     artist_ids = []
-    if "artist" in wants and candidate.get("artist"):
+    if "artist" in wants and candidate.get("artist") and \
+            (overwrite or not current_artists):
         artist_ids = _resolve_artists(conn, candidate["artist"])
 
     # 专辑解析
     album_id = None
-    if "album" in wants and candidate.get("album"):
-        album_id = _resolve_album(conn, candidate["album"], artist_ids)
+    if "album" in wants and candidate.get("album") and \
+            (overwrite or not trow["album_id"]):
+        album_id = _resolve_album(
+            conn, candidate["album"],
+            artist_ids or [aid for aid, _name in current_artists],
+            current_album_id=trow["album_id"])
 
     # 曲目元数据更新
     patch = {
@@ -590,8 +688,10 @@ def _match_one(conn, song, sources, lyric_options, wants, write_mode,
 
     # 歌词
     lyrics_updated = False
-    if "lyrics" in wants and candidate.get("id"):
-        content = _fetch_lyrics(candidate, song, lyric_options, sources)
+    if "lyrics" in wants and candidate.get("id") and \
+            (overwrite or not _has_lyrics(conn, trow["id"])):
+        content = _fetch_lyrics(candidate, song, lyric_options, sources,
+                                verified=verified, references=references)
         if content:
             err = _write_lyrics(conn, trow["id"], content)
             if err:
@@ -601,7 +701,8 @@ def _match_one(conn, song, sources, lyric_options, wants, write_mode,
 
     # 封面
     cover_updated = False
-    if "cover" in wants and candidate.get("picUrl"):
+    if "cover" in wants and candidate.get("picUrl") and \
+            (overwrite or not trow["cover_guid"]):
         image = _download_image(candidate["picUrl"])
         if image:
             err = _write_cover(conn, trow["id"], image)
@@ -646,7 +747,7 @@ def batch_match(songs, sources=None, lyric_options=None, wants=None,
     - sources: 启用的平台 id 列表（顺序即优先级）
     - wants: 要匹配的字段集合（title/artist/album/year/trackNumber/discNumber/cover/lyrics）
     - write_mode: fill（仅空值）/ overwrite
-    - auto_confirm: 自动取第一个候选（服务端处理，无需确认）
+    - auto_confirm: 自动取最佳可信候选（服务端处理，无需确认）
     """
     if sources is None:
         sources = list(SOURCE_REGISTRY.keys())

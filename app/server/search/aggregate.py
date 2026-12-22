@@ -119,8 +119,12 @@ def search_covers(keyword, sources, search_type=0, page=1, page_size=10,
 
 
 def get_lyrics(platform, song, timeout=8, convert="none",
-               remove_blank_lines=False, filter_rules=None):
+               remove_blank_lines=False, filter_rules=None,
+               search_fallback=True):
     """获取某平台歌词。返回响应 data dict。
+
+    search_fallback=False 时只按 song 自带的 id 取词，不再按标题重新搜索
+    （该搜索不校验候选，批量写库场景应由调用方先确认歌曲）。
 
     平台模块返回结构化歌词行（Lyrico structured 交换格式）：
         original:   [[lineStart, lineEnd, "整行文本"] | [lineStart, lineEnd, [[ws, we, "词"], ...]]]
@@ -140,7 +144,7 @@ def get_lyrics(platform, song, timeout=8, convert="none",
 
     # 自动搜索场景：客户端只有 title/artist、无源歌曲 id（songId 为标题占位），
     # 或按 id 未取到歌词 → 先用 title+artist 搜索拿候选 id，再取歌词。
-    if not result.get("original") and song.get("title"):
+    if search_fallback and not result.get("original") and song.get("title"):
         song_id = str(song.get("songId") or song.get("id") or "")
         keyword = " ".join(
             x for x in [song.get("title"), song.get("artist")] if x
