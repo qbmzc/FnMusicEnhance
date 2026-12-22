@@ -92,6 +92,7 @@
 | `FNMUSIC_DOWNLOAD_DIR` / `FNMUSIC_DOWNLOAD_ON_FAVORITE` | 收藏归档目录 / 收藏自动下载 | 空 / `true` |
 | `FNMUSIC_MEDIA_CACHE_DIR` / `FNMUSIC_MEDIA_CACHE_MAX_MB` | 播放缓存目录 / 容量上限 | `$RUN_DIR/media-cache` / `10240` |
 | `FNMUSIC_TARGET_SOCK` / `FNMUSIC_UPSTREAM_SOCK` | 接管目标 / 官方后端 socket | `/var/run/trim_music.socket` / `/var/run/trim_music_upstream.socket` |
+| `FNMUSIC_STREAM_AUTH` | 播放在线曲目 / 本地日推前校验飞牛音乐登录；关闭后无需登录即可播放，仅用于排查客户端兼容问题 | `true` |
 | `FNMUSIC_MUSICBOX_BIND` | 音源服务监听地址 | `127.0.0.1` |
 | `FNMUSIC_PUSHPLUS_ENABLED` 等 | PushPlus 推送配置 | 关闭 / 空 |
 
@@ -413,8 +414,10 @@ uv pip install -r app/proxy/requirements.txt -r app/musicbox-service/requirement
 
 ## 构建 / 发布
 
-推 `main` / `master`（或手动触发 workflow）由 GitHub Actions 打包并发布 `.fpk`：
+推送后由 GitHub Actions 打包 `.fpk`：
 
+- `main` / `master`：打包并发布 Release
+- 其他分支：只打包，在该次运行页面的 Artifacts 里下载测试包（保留 14 天），不创建 Release
 - 版本号从 `manifest` 的 `version` 字段读取
 - 产物：`FnMusicEnhance-<version>.fpk`
 - 工作流：`.github/workflows/release.yml`
