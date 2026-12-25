@@ -1,7 +1,14 @@
 [
   {
-    "stepTitle": "网易云音源",
+    "stepTitle": "在线音乐（网易云）",
     "items": [
+      {
+        "type": "switch",
+        "field": "wizard_online_enabled",
+        "label": "启用在线音乐（网易云）",
+        "initValue": "true",
+        "helpText": "关闭后停止网易云音源服务并把 socket 还给飞牛官方后端；文件夹浏览、歌词、封面和元数据编辑不受影响。从关闭切到开启时会补装所需的 Python 依赖。"
+      },
       {
         "type": "select",
         "field": "wizard_netease_quality",

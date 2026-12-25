@@ -36,12 +36,19 @@ main() {
     # 3. 停音源服务（配置里的监听地址/降级开关可能变了）
     lib_stop_pid "musicbox" "${MUSICBOX_PID}" 10
 
-    # 4. 重新拉起。start.sh 自身幂等：ui 若已在运行会被跳过
-    if bash "${SCRIPT_DIR}/start.sh" >> "${LOG_DIR}/info.log" 2>&1; then
+    # 4. 重新拉起。start.sh 自身幂等：ui / 增强接口若已在运行会被跳过；
+    #    在线音乐关闭时它不会启动音源服务、也不会接管 socket
+    bash "${SCRIPT_DIR}/start.sh" >> "${LOG_DIR}/info.log" 2>&1
+    local rc=$?
+    if [ "${rc}" -eq 0 ]; then
         lib_log "=== restart_services 完成 ==="
         return 0
     fi
-    lib_fail "重启后未能重新接管。飞牛音乐当前为官方直连状态（可正常使用），详见 ${LOG_DIR}"
+    if lib_online_enabled && ! lib_probe_proxy; then
+        lib_fail "重启后在线音乐未能重新接管。飞牛音乐当前为官方直连状态（可正常使用），详见 ${LOG_DIR}"
+    else
+        lib_fail "重启后部分服务未能启动（start.sh rc=${rc}），详见 ${LOG_DIR}"
+    fi
     return 1
 }
 

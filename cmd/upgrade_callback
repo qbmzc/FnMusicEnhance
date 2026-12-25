@@ -65,8 +65,14 @@ if [ ! -f "${PKGVAR}/upgrade.was-running" ]; then
 fi
 rm -f "${PKGVAR}/upgrade.was-running"
 
-if bash "${BIN}/start.sh" >> "${log_file}" 2>&1; then
+bash "${BIN}/start.sh" >> "${log_file}" 2>&1
+rc=$?
+if [ "${rc}" -eq 0 ]; then
     echo "[fnmusic-ext] 已升级到 ${TRIM_APPVER:-新版本} 并重新启动。"
+    exit 0
+fi
+if [ "${rc}" -eq 2 ]; then
+    echo "[fnmusic-ext] 已升级到 ${TRIM_APPVER:-新版本}；部分服务未能启动，详见 ${log_file}"
     exit 0
 fi
 

@@ -1,9 +1,10 @@
 #!/bin/bash
 # main —— 处理 start / stop / status（$1）
 #
-# start: 先起网易云音源服务，再接管 socket 起代理。
-# stop : 先停代理，再把 socket 还原给飞牛官方后端，最后停音源服务。
-# status: 代理存活且确实接管成功才算 running（exit 0），否则 exit 3。
+# start: 先起增强接口；在线音乐开启时再起网易云音源服务、接管 socket 起代理。
+#        两部分互相独立：只起来一部分也算启动成功（警告写入 TRIM_TEMP_LOGFILE）。
+# stop : 先停代理，再把 socket 还原给飞牛官方后端，最后停音源服务与增强接口。
+# status: 增强接口或在线部分任一在运行即 running（exit 0），否则 exit 3。
 #
 # 官方约定：生命周期脚本应尽量幂等；失败前把用户可见错误写入 $TRIM_TEMP_LOGFILE。
 set -uo pipefail
@@ -42,7 +43,11 @@ case "${1:-}" in
     start)
         need "start.sh" || exit 1
         bash "${BIN}/start.sh"
-        exit $?
+        rc=$?
+        # 2 = 部分就绪：另一部分的失败原因已由 start.sh 写入 TRIM_TEMP_LOGFILE，
+        # 看门狗会继续重试，不把整个应用判为启动失败
+        [ "${rc}" -eq 2 ] && exit 0
+        exit "${rc}"
         ;;
     stop)
         need "stop.sh" || exit 1

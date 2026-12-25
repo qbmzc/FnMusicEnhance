@@ -1,10 +1,17 @@
 [
   {
-    "stepTitle": "网易云音源",
+    "stepTitle": "在线音乐（网易云）",
     "items": [
       {
         "type": "tips",
-        "helpText": "本扩展只有网易云一个在线音源，且只使用你稍后扫码登录的那一个私人账号的权益。安装完成后请在飞牛桌面打开「飞牛音乐增强」扫码登录，否则只能播放免费曲目、也不会有「每日推荐」。"
+        "helpText": "在线音乐只有网易云一个音源，且只使用你稍后扫码登录的那一个私人账号的权益。启用时，安装完成后请在飞牛桌面打开「飞牛音乐增强」扫码登录，否则只能播放免费曲目、也不会有「每日推荐」。"
+      },
+      {
+        "type": "switch",
+        "field": "wizard_online_enabled",
+        "label": "启用在线音乐（网易云）",
+        "initValue": "true",
+        "helpText": "开启：接管飞牛音乐后端 socket，提供网易云在线搜索、播放、每日推荐等（需要联网安装 Python 依赖）。关闭：只保留文件夹浏览、歌词、封面和元数据编辑，不接管 socket、不安装音源依赖，本页其余选项可忽略。以后可在「应用设置」里随时切换。"
       },
       {
         "type": "select",
@@ -106,14 +113,14 @@
         "field": "wizard_pip_index",
         "label": "pip 镜像源",
         "initValue": "https://pypi.tuna.tsinghua.edu.cn/simple",
-        "helpText": "安装 Python 依赖时使用。国内网络建议保留清华源；海外机器可改为 https://pypi.org/simple",
+        "helpText": "安装在线音乐与管理页的 Python 依赖时使用。国内网络建议保留清华源；海外机器可改为 https://pypi.org/simple。依赖装不上不会影响文件夹浏览、歌词、封面和元数据编辑。",
         "rules": [
           { "pattern": "^https?://", "message": "必须以 http:// 或 https:// 开头" }
         ]
       },
       {
         "type": "tips",
-        "helpText": "应用会以 root 生命周期脚本接管 /var/run/trim_music.socket（这是无侵入接管的必要条件），而网易云音源服务则降权到专用包用户运行。卸载或停止时会自动把 socket 还原给飞牛官方后端，不会让飞牛音乐失效。"
+        "helpText": "启用在线音乐时，应用会以 root 生命周期脚本接管 /var/run/trim_music.socket（这是无侵入接管的必要条件），而网易云音源服务则降权到专用包用户运行。卸载或停止时会自动把 socket 还原给飞牛官方后端，不会让飞牛音乐失效。关闭在线音乐时不会接管 socket，也不安装音源服务依赖。"
       }
     ]
   }

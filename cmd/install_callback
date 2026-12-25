@@ -1,8 +1,9 @@
 #!/bin/bash
 # install_callback —— 安装文件落地【之后】执行：建运行环境
 #
-# 把包载荷 stage 到 $TRIM_PKGVAR/app、创建虚拟环境并安装依赖、
-# 按向导值生成 .env（权限 600）。全程幂等，可重复执行。
+# 把包载荷 stage 到 $TRIM_PKGVAR/app、按向导值生成 .env（权限 600）、
+# 创建虚拟环境并安装依赖（依赖装不上只降级在线音乐 / 管理页，不让安装失败）。
+# 全程幂等，可重复执行。
 # 这里【不】启动服务：ctl_stop=true 时由飞牛在随后调用 cmd/main start。
 #
 # 官方约定：生命周期脚本应尽量幂等；失败前把用户可见错误写入 $TRIM_TEMP_LOGFILE。
@@ -44,6 +45,10 @@ log_file="${PKGVAR}/logs/setup.log"
 mkdir -p "$(dirname "${log_file}")" 2>/dev/null
 
 if bash "${BIN}/setup.sh" >> "${log_file}" 2>&1; then
+    if grep -q "^FNMUSIC_ONLINE_ENABLED='false'" "${RUN_DIR}/.env" 2>/dev/null; then
+        echo "[fnmusic-ext] 运行环境已就绪（在线音乐已关闭，只启用文件夹浏览、歌词、封面和元数据编辑）。"
+        exit 0
+    fi
     echo "[fnmusic-ext] 运行环境已就绪。下一步：在应用中心启动本应用，然后按提示扫码登录网易云。"
     # 把登录指引也写进用户可见日志，避免用户装完不知道还要扫码
     if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
@@ -58,6 +63,6 @@ if bash "${BIN}/setup.sh" >> "${log_file}" 2>&1; then
     exit 0
 fi
 
-fail "准备运行环境失败（虚拟环境创建或依赖安装出错）。完整日志：${PKGVAR}/logs/setup.log"
+fail "准备运行环境失败（复制程序文件、写入配置或查找 Python 运行时出错）。完整日志：${PKGVAR}/logs/setup.log"
 tail -n 30 "${log_file}" >> "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
 exit 1

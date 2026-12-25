@@ -1,7 +1,7 @@
 #!/bin/bash
 # config_callback —— 应用设置【提交后】执行：重写 .env 并重启
 #
-# 只重写配置、不重建虚拟环境（REBUILD_VENV=0），随后重启使新配置生效。
+# 只重写配置、不重建已有虚拟环境（REBUILD_VENV=missing 只补建缺失的），随后重启使新配置生效。
 # 重启会经过完整的 socket 停机/接管流程，飞牛音乐在此窗口内短暂回到官方直连。
 #
 # 官方约定：生命周期脚本应尽量幂等；失败前把用户可见错误写入 $TRIM_TEMP_LOGFILE。
@@ -51,8 +51,9 @@ mkdir -p "$(dirname "${log_file}")" 2>/dev/null
     echo "=== $(date '+%F %T') config_callback ==="
 } >> "${log_file}" 2>/dev/null
 
-# 只更新配置，跳过耗时的虚拟环境重建
-if ! FNMUSICEXT_REBUILD_VENV=false bash "${BIN}/setup.sh" >> "${log_file}" 2>&1; then
+# 只更新配置，不重建已有的虚拟环境；但缺失的会补建
+# （例如安装时关闭了在线音乐，现在打开 → 需要补装音源服务依赖）
+if ! FNMUSICEXT_REBUILD_VENV=missing bash "${BIN}/setup.sh" >> "${log_file}" 2>&1; then
     fail "写入新配置失败，详见 ${log_file}"
     tail -n 20 "${log_file}" >> "${TRIM_TEMP_LOGFILE:-/dev/null}" 2>/dev/null
     exit 1
@@ -64,8 +65,15 @@ fi
 bash "${BIN}/stop.sh" >> "${log_file}" 2>&1
 lib_restart_marker_begin
 trap 'lib_restart_marker_end' EXIT INT TERM
-if bash "${BIN}/start.sh" >> "${log_file}" 2>&1; then
+bash "${BIN}/start.sh" >> "${log_file}" 2>&1
+rc=$?
+if [ "${rc}" -eq 0 ]; then
     echo "[fnmusic-ext] 配置已更新并重启生效。"
+    exit 0
+fi
+if [ "${rc}" -eq 2 ]; then
+    # 部分就绪：失败原因已由 start.sh 写入 TRIM_TEMP_LOGFILE，看门狗会继续重试
+    echo "[fnmusic-ext] 配置已更新；部分服务未能启动，详见 ${log_file}"
     exit 0
 fi
 

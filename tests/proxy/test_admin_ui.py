@@ -1384,3 +1384,50 @@ def test_download_tasks_nested_prefix(path):
     normalized, base = admin_ui.normalize_path(path)
     assert normalized == path[len('/nested/app/FnMusicEnhance'):]
     assert base == '/nested/app/FnMusicEnhance/'
+
+
+# ================================= v3.0：在线音乐总开关 =================================
+
+
+def test_health_online_disabled_reports_only_enhance(env, monkeypatch):
+    """关闭在线音乐时，音源不可达 / 未接管 / 未登录都是预期状态，不能当成故障摊给用户。"""
+    env.write_text(env.read_text(encoding="utf-8") + "FNMUSIC_ONLINE_ENABLED='false'\n",
+                   encoding="utf-8")
+
+    def boom(r):
+        raise AssertionError("在线音乐关闭时不该再去探测音源服务")
+
+    mock_mb(boom)
+
+    async def fake_enhance_health():
+        return {"ok": True}
+
+    monkeypatch.setattr(admin_ui, "_probe_enhance_health", fake_enhance_health)
+    with TestClient(admin_ui.app) as c:
+        body = c.get("/api/health", headers=ADMIN).json()
+    assert body["ok"] is True
+    assert body["online_enabled"] is False
+    assert body["healthy"] is True
+    assert body["problems"] == []
+
+
+def test_health_online_disabled_still_reports_enhance_outage(env, monkeypatch):
+    env.write_text(env.read_text(encoding="utf-8") + "FNMUSIC_ONLINE_ENABLED='false'\n",
+                   encoding="utf-8")
+
+    async def fake_enhance_health():
+        return {"ok": False}
+
+    monkeypatch.setattr(admin_ui, "_probe_enhance_health", fake_enhance_health)
+    with TestClient(admin_ui.app) as c:
+        body = c.get("/api/health", headers=ADMIN).json()
+    assert body["healthy"] is False
+    assert "增强服务不可达" in "\n".join(body["problems"])
+
+
+def test_health_online_enabled_by_default(monkeypatch):
+    mock_mb(lambda r: httpx.Response(200, json={"ok": True, "data": {"logged_in": True}}))
+    monkeypatch.setattr(admin_ui, "PROXY_SOCK", "/nonexistent.sock")
+    with TestClient(admin_ui.app) as c:
+        body = c.get("/api/health", headers=ADMIN).json()
+    assert body["online_enabled"] is True

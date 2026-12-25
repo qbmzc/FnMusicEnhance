@@ -23,7 +23,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_MAX_MB="${FNMUSIC_LOG_MAX_MB:-10}"
 LOG_MAX_DAYS="${FNMUSIC_LOG_MAX_DAYS:-30}"
 
-# 重建虚拟环境（升级时装新依赖）——设为 0 可跳过，节省升级时间
+# 虚拟环境策略：
+#   true / 1（默认，安装与升级）：重建全部需要的虚拟环境、装新依赖
+#   missing（应用设置保存）：只补建缺失的（例如刚打开在线音乐）
+#   false / 0：完全跳过
 REBUILD_VENV="${FNMUSICEXT_REBUILD_VENV:-1}"
 
 # 保留模式（升级专用，由 cmd/upgrade_callback 设置）：
@@ -140,6 +143,8 @@ write_env_file() {
         echo "FNMUSIC_HOME=$(dq "${RUN_DIR}")"
         echo "FNMUSIC_VERSION=$(dq "${TRIM_APPVER:-0.0.0}")"
         echo "FNMUSIC_MODE=$(dq "host")"
+        echo "# --- 在线音乐总开关：false = 不接管飞牛音乐 socket、不启动网易云音源（增强接口照常） ---"
+        echo "FNMUSIC_ONLINE_ENABLED=$(dq "$(norm_bool "$(pick_env FNMUSIC_ONLINE_ENABLED wizard_online_enabled true)")")"
         echo "# --- 网易云音源（唯一音源） ---"
         echo "FNMUSIC_NETEASE_ENABLED=$(dq "true")"
         echo "FNMUSIC_MUSICBOX_URL=$(dq "http://127.0.0.1:${MUSICBOX_PORT}")"
@@ -260,7 +265,7 @@ write_env_file() {
             while IFS= read -r k; do
                 [ -n "${k}" ] || continue
                 case "${k}" in
-                    FNMUSIC_HOME|FNMUSIC_VERSION|FNMUSIC_MODE|FNMUSIC_NETEASE_ENABLED|\
+                    FNMUSIC_HOME|FNMUSIC_VERSION|FNMUSIC_MODE|FNMUSIC_ONLINE_ENABLED|FNMUSIC_NETEASE_ENABLED|\
                     FNMUSIC_MUSICBOX_URL|FNMUSIC_NETEASE_QUALITY|FNMUSIC_NETEASE_SEARCH_LIMIT|\
                     FNMUSIC_ONLINE_LIMIT|FNMUSIC_NETEASE_WAIT_S|FNMUSIC_LATE_PAGE_WAIT_S|\
                     FNMUSIC_SEARCH_TIMEOUT|FNMUSIC_SEARCH_CACHE_TTL|FNMUSIC_SEARCH_EMPTY_TTL|\
@@ -304,46 +309,88 @@ write_env_file() {
     return 0
 }
 
-build_venvs() {
-    [ "$(norm_bool "${REBUILD_VENV}")" = "true" ] || {
-        lib_log "REBUILD_VENV=false，跳过虚拟环境重建"
-        return 0
+build_one_venv() {
+    # build_one_venv <python> <name> <requirements> <pip index>
+    local py="$1" name="$2" req="$3" idx="$4"
+    local venv="${RUN_DIR}/.venv-${name}"
+    if [ ! -x "${venv}/bin/python" ]; then
+        lib_log "创建虚拟环境 ${venv}"
+        "${py}" -m venv "${venv}" >> "${LOG_DIR}/setup.log" 2>&1 || {
+            lib_warn "创建虚拟环境 ${venv} 失败（详见 ${LOG_DIR}/setup.log）。请确认已安装 ${PYTHON_APP} 运行时包。"
+            return 1
+        }
+    fi
+    lib_log "安装依赖: ${req} (pip index=${idx})"
+    "${venv}/bin/pip" install -q --disable-pip-version-check -U pip \
+        -i "${idx}" >> "${LOG_DIR}/setup.log" 2>&1
+    "${venv}/bin/pip" install -q --disable-pip-version-check -r "${req}" \
+        -i "${idx}" >> "${LOG_DIR}/setup.log" 2>&1 || {
+        lib_warn "使用镜像源 ${idx} 安装 ${name} 依赖失败，回退官方 PyPI 源重试"
+        "${venv}/bin/pip" install -q --disable-pip-version-check -r "${req}" \
+            -i "https://pypi.org/simple" >> "${LOG_DIR}/setup.log" 2>&1 || {
+            lib_warn "安装 ${name} 依赖失败（镜像源与官方源均不可用）。详见 ${LOG_DIR}/setup.log"
+            return 1
+        }
     }
+    return 0
+}
+
+build_venvs() {
+    # 增强接口（app/server）只用 Python 标准库，不需要任何虚拟环境；
+    # 虚拟环境只服务于管理页（.venv-proxy）与在线音乐（.venv-proxy + .venv-musicbox）。
+    # 因此这里的任何失败都只降级对应功能，绝不让整个安装/升级失败。
+    local mode
+    mode="$(echo "${REBUILD_VENV}" | tr '[:upper:]' '[:lower:]')"
+    if [ "${mode}" != "missing" ] && [ "$(norm_bool "${mode}")" != "true" ]; then
+        lib_log "REBUILD_VENV=${REBUILD_VENV}，跳过虚拟环境"
+        return 0
+    fi
+
+    # 管理页总是需要 .venv-proxy；音源服务只在在线音乐开启时需要
+    local names="proxy" online="false"
+    if lib_online_enabled; then
+        online="true"
+        names="proxy musicbox"
+    fi
+
+    local todo="" name
+    for name in ${names}; do
+        if [ "${mode}" = "missing" ] && [ -x "${RUN_DIR}/.venv-${name}/bin/uvicorn" ]; then
+            continue
+        fi
+        todo="${todo} ${name}"
+    done
+    if [ -z "${todo}" ]; then
+        lib_log "虚拟环境齐全，无需补建（在线音乐=${online}）"
+        return 0
+    fi
+
+    # Python 缺失时增强接口同样无法运行，这是唯一需要整体失败的情况
     local py
     py="$(lib_check_python)" || return 1
-    lib_log "使用 Python: ${py} ($(py_ver "${py}"))"
+    lib_log "使用 Python: ${py} ($(py_ver "${py}"))，待建虚拟环境:${todo}（在线音乐=${online}）"
 
     # pip 镜像源以【已合并的 .env】为准（可能是用户保留的旧值）
     local idx
     idx="$(lib_read_env_value FNMUSIC_PIP_INDEX "https://pypi.tuna.tsinghua.edu.cn/simple")"
-    local name req
-    for name in proxy musicbox; do
-        local venv="${RUN_DIR}/.venv-${name}"
+    local req failed=""
+    for name in ${todo}; do
         if [ "${name}" = "proxy" ]; then
             req="${RUN_DIR}/proxy/requirements.txt"
         else
             req="${RUN_DIR}/musicbox-service/requirements.txt"
         fi
-        if [ ! -x "${venv}/bin/python" ]; then
-            lib_log "创建虚拟环境 ${venv}"
-            "${py}" -m venv "${venv}" >> "${LOG_DIR}/setup.log" 2>&1 || {
-                lib_fail "创建虚拟环境 ${venv} 失败（详见 ${LOG_DIR}/setup.log）。请确认已安装 python3-venv 等价能力或 ${PYTHON_APP} 运行时包。"
-                return 1
-            }
-        fi
-        lib_log "安装依赖: ${req} (pip index=${idx})"
-        "${venv}/bin/pip" install -q --disable-pip-version-check -U pip \
-            -i "${idx}" >> "${LOG_DIR}/setup.log" 2>&1
-        "${venv}/bin/pip" install -q --disable-pip-version-check -r "${req}" \
-            -i "${idx}" >> "${LOG_DIR}/setup.log" 2>&1 || {
-            lib_warn "使用镜像源 ${idx} 安装 ${name} 依赖失败，回退官方 PyPI 源重试"
-            "${venv}/bin/pip" install -q --disable-pip-version-check -r "${req}" \
-                -i "https://pypi.org/simple" >> "${LOG_DIR}/setup.log" 2>&1 || {
-                lib_fail "安装 ${name} 依赖失败（镜像源与官方源均不可用）。详见 ${LOG_DIR}/setup.log"
-                return 1
-            }
-        }
+        build_one_venv "${py}" "${name}" "${req}" "${idx}" || failed="${failed} ${name}"
     done
+
+    if [ -n "${failed}" ]; then
+        if [ "${online}" = "true" ]; then
+            lib_warn "Python 依赖安装失败（${failed# }）：在线音乐与管理页暂不可用；文件夹浏览、歌词、封面和元数据编辑不受影响。检查网络或 pip 镜像源后，在「应用设置」里重新保存一次即可补装。详见 ${LOG_DIR}/setup.log"
+        else
+            lib_warn "管理页依赖安装失败：桌面「飞牛音乐增强」暂不可用；文件夹浏览、歌词、封面和元数据编辑不受影响。详见 ${LOG_DIR}/setup.log"
+        fi
+        return 0
+    fi
     lib_log "虚拟环境就绪"
     return 0
 }

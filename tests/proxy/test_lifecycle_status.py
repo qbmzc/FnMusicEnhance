@@ -36,6 +36,7 @@ OVERRIDE = textwrap.dedent(
     UI_PID="${TEST_PKGVAR}/ui.pid"
     MUSICBOX_PID="${TEST_PKGVAR}/musicbox.pid"
     MUSICBOX_URL="http://127.0.0.1:1"
+    ENV_FILE="${TEST_PKGVAR}/app/.env"
     TARGET_SOCK="${TEST_PKGVAR}/trim_music.socket"
     RESTART_MARKER="${TEST_PKGVAR}/restart.inprogress"
     TAKEOVER_LOST_MARKER="${TEST_PKGVAR}/takeover.lost"
@@ -69,6 +70,13 @@ def app(tmp_path):
 
         def unmark(self, name: str) -> None:
             (pkgvar / name).unlink(missing_ok=True)
+
+        def online(self, enabled: bool) -> None:
+            env_file = pkgvar / "app" / ".env"
+            env_file.parent.mkdir(exist_ok=True)
+            env_file.write_text(
+                "FNMUSIC_ONLINE_ENABLED='%s'\n" % ("true" if enabled else "false"),
+                encoding="utf-8")
 
         def run(self, probe_ok: bool, grace: int | None = None) -> subprocess.CompletedProcess:
             env = dict(os.environ)
@@ -104,19 +112,22 @@ def test_takeover_lost_with_watchdog_still_reports_running(app):
 
 
 def test_takeover_lost_without_watchdog_reports_not_running(app):
-    """没人会来救了，那就得诚实报未运行——否则永远是「已启用但不能用」。"""
+    """没人会来救了，增强接口也不在 —— 诚实报未运行，否则永远是「已启用但不能用」。"""
+    app.unmark("app.pid")
     app.mark("proxy.pid")
     r = app.run(probe_ok=False)
     assert r.returncode == 3
 
 
 def test_proxy_dead_reports_not_running(app):
+    app.unmark("app.pid")
     app.mark("watchdog.pid")
     assert app.run(probe_ok=False).returncode == 3
 
 
 def test_grace_expired_stops_pretending(app):
     """宽限期内报 running，超期说明看门狗真救不回来，该让人介入了。"""
+    app.unmark("app.pid")
     app.mark("proxy.pid")
     app.mark("watchdog.pid")
     assert app.run(probe_ok=False, grace=600).returncode == 0
@@ -137,3 +148,63 @@ def test_recovered_takeover_resets_the_clock(app):
     assert (app.pkgvar / "takeover.lost").exists()
     app.run(probe_ok=True)
     assert not (app.pkgvar / "takeover.lost").exists()
+
+
+# ---------------------------------------------------------------------------
+# v3.0：增强接口与在线音乐互相独立
+#
+# 增强接口（文件夹浏览 / 歌词 / 封面 / 元数据编辑）只依赖 Python 标准库，
+# 在线部分（socket 接管 + 网易云音源）出故障时它照常可用 —— 此时应用仍是
+# 「已启用」，在线部分的问题只写进说明，由看门狗重试、管理页展示。
+# ---------------------------------------------------------------------------
+
+
+def test_enhance_alive_keeps_app_running_when_proxy_dead(app):
+    """在线部分整个挂了，但增强接口还在 —— 不能把整个应用报成未启用。"""
+    app.mark("watchdog.pid")
+    r = app.run(probe_ok=False)
+    assert r.returncode == 0, r.stderr
+    assert "代理进程不存在" in r.stderr, "在线部分的故障必须如实写进说明"
+
+
+def test_enhance_alive_keeps_app_running_after_grace_expired(app):
+    app.mark("proxy.pid")
+    app.mark("watchdog.pid")
+    marker = app.pkgvar / "takeover.lost"
+    marker.touch()
+    old = int(marker.stat().st_mtime) - 3600
+    os.utime(marker, (old, old))
+    r = app.run(probe_ok=False, grace=600)
+    assert r.returncode == 0
+    assert "需人工介入" in r.stderr
+
+
+def test_online_alive_keeps_app_running_when_enhance_dead(app):
+    app.unmark("app.pid")
+    app.mark("proxy.pid")
+    r = app.run(probe_ok=True)
+    assert r.returncode == 0
+    assert "增强服务进程不存在" in r.stderr
+
+
+def test_online_disabled_only_enhance_matters(app):
+    """在线音乐关闭：没有代理是预期状态，不算故障。"""
+    app.online(False)
+    r = app.run(probe_ok=False)
+    assert r.returncode == 0, r.stderr
+    assert "online=off" in r.stdout
+    assert "代理" not in r.stderr, "关闭在线音乐时不该再报代理相关问题"
+
+
+def test_online_disabled_and_enhance_dead_reports_not_running(app):
+    app.online(False)
+    app.unmark("app.pid")
+    assert app.run(probe_ok=False).returncode == 3
+
+
+def test_online_disabled_ignores_leftover_proxy_probe(app):
+    """关闭后即使探测到代理（例如旧版 fnmusicext 在接管），也不参与判定。"""
+    app.online(False)
+    app.unmark("app.pid")
+    app.mark("proxy.pid")
+    assert app.run(probe_ok=True).returncode == 3

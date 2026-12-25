@@ -8,6 +8,13 @@
 #   3. 最后停音源服务
 #
 # 幂等：任何一步「已经处于目标状态」都视为成功，绝不因重复执行而报错。
+#
+# 用法：
+#   stop.sh          完整停机（应用中心「停止」/ 卸载 / 升级）：落主动停机标志，
+#                    停看门狗、管理页、在线部分与增强接口
+#   stop.sh online   只回滚在线部分（代理 + socket 还原 + 音源服务），不落停机标志，
+#                    增强接口 / 管理页 / 看门狗保持运行。供 start.sh 在在线部分
+#                    启动失败时使用。
 # ==============================================================================
 set -uo pipefail
 
@@ -128,20 +135,8 @@ verify_official() {
     return 0
 }
 
-main() {
-    lib_log "=== stop 开始 ==="
+stop_online() {
     lib_log "[stop-diagnostics] restore_script=${RUN_DIR}/restore.sh restore_log=${LOG_DIR}/restore.log"
-    # 0. 先落「主动停机」标志并停看门狗：看门狗的职责是把死掉的服务拉起来，
-    #    主动停机时必须让它先闭嘴，否则刚停完 30s 内又被原样拉回来。
-    #    标志由下一次 start.sh 清除（看门狗发起的 start 见到标志会直接放弃）。
-    lib_stopped_flag_mark
-    lib_stop_pid "watchdog" "${WATCHDOG_PID}" 5
-    # 0.5 再停管理页面：它可能会调用 restart_services.sh，先断掉这条路径，
-    #     避免停机过程中页面又发起一次重启造成竞争
-    lib_stop_pid "ui" "${UI_PID}" 10
-    # pidfile 可能因启动竞态丢失，按 socket 路径精确兜底清理，杜绝孤儿进程
-    lib_kill_stale_by_sock "${UI_SOCK}"
-    rm -f "${UI_SOCK}" 2>/dev/null
     log_socket_state "before-proxy-stop"
     export FNMUSIC_RESTORE_PROXY_OWNED=0
     if lib_probe_proxy; then
@@ -156,6 +151,30 @@ main() {
     verify_official
     # 3. 停音源服务
     lib_stop_pid "musicbox" "${MUSICBOX_PID}" 10
+}
+
+main() {
+    if [ "${1:-}" = "online" ]; then
+        lib_log "=== stop(online) 开始：只回滚在线部分 ==="
+        stop_online
+        lib_log "=== stop(online) 完成 ==="
+        return 0
+    fi
+    lib_log "=== stop 开始 ==="
+    # 0. 先落「主动停机」标志并停看门狗：看门狗的职责是把死掉的服务拉起来，
+    #    主动停机时必须让它先闭嘴，否则刚停完 30s 内又被原样拉回来。
+    #    标志由下一次 start.sh 清除（看门狗发起的 start 见到标志会直接放弃）。
+    lib_stopped_flag_mark
+    lib_stop_pid "watchdog" "${WATCHDOG_PID}" 5
+    # 0.5 再停管理页面：它可能会调用 restart_services.sh，先断掉这条路径，
+    #     避免停机过程中页面又发起一次重启造成竞争
+    lib_stop_pid "ui" "${UI_PID}" 10
+    # pidfile 可能因启动竞态丢失，按 socket 路径精确兜底清理，杜绝孤儿进程
+    lib_kill_stale_by_sock "${UI_SOCK}"
+    rm -f "${UI_SOCK}" 2>/dev/null
+    # 1~3. 在线部分：停代理 → 复位 socket → 停音源服务
+    stop_online
+    # 4. 增强接口
     bash "${SCRIPT_DIR}/enhance.sh" stop
     lib_log "=== stop 完成 ==="
     return 0

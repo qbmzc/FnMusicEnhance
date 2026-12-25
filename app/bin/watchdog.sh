@@ -9,6 +9,7 @@
 # 直到用户手动重启。另一种形态是代理/音源进程因故死亡（OOM 等），同样无人拉起。
 #
 # 职责（每 FNMUSIC_WATCHDOG_INTERVAL_S 秒，默认 30，.env 里设 0 关闭）：
+#   0. 增强接口进程不存在 → 调 start.sh 幂等恢复（在线音乐关闭时只做这一项）；
 #   1. 代理进程不存在，或存在但 socket 接管丢失 → 调 start.sh 幂等恢复；
 #   2. musicbox 音源进程不存在 → 同样走 start.sh（幂等，只补缺失的部分）；
 #   3. 主动停机（stop.sh 落 stopped.flag）→ 立即退出，绝不起死回生；
@@ -64,6 +65,9 @@ main() {
         if ! lib_pid_alive "${PKGVAR}/app.pid"; then
             need=1
             reason="增强服务进程不存在"
+        elif ! lib_online_enabled; then
+            # 在线音乐已关闭：只看护增强接口，绝不去碰 socket
+            :
         elif ! lib_pid_alive "${PROXY_PID}"; then
             need=1
             reason="代理进程不存在"
@@ -105,6 +109,7 @@ main() {
         fi
 
         lib_warn "watchdog：${reason}，尝试自动恢复..."
+        # start.sh 返回 2 = 只恢复了一部分（例如飞牛音乐还没起来），按失败退避重试
         if bash "${SCRIPT_DIR}/start.sh" >> "${LOG_DIR}/watchdog.log" 2>&1; then
             lib_log "watchdog：恢复完成（${reason}）"
             fails=0

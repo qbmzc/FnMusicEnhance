@@ -231,6 +231,16 @@ lib_read_env_value() {
     echo "${default}"
 }
 
+# 在线音乐总开关（v3.0）：.env 的 FNMUSIC_ONLINE_ENABLED，缺省视为开启。
+# 关闭时不启动网易云音源、不接管 /var/run/trim_music.socket，
+# 只运行移动端增强接口（文件夹浏览 / 歌词 / 封面 / 元数据编辑）。
+lib_online_enabled() {
+    case "$(lib_read_env_value FNMUSIC_ONLINE_ENABLED true | tr '[:upper:]' '[:lower:]')" in
+        false|0|no|off) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 # ------------------------------------------------------------------------------
 # 降级运行：把不需要 root 的进程切到专用包用户
 # ------------------------------------------------------------------------------

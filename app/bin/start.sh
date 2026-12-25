@@ -1,10 +1,17 @@
 #!/bin/bash
 # ==============================================================================
 # fnmusic-ext fpk：启动
-#   1. 网易云音源服务（降权到专用包用户，监听 8770）
-#   2. Unix Socket 接管 + 代理服务（必须 root，见 fnmusic-lib.sh 头部说明）
+#   1. 移动端增强接口（nginx /music-enhance/，只依赖 Python 标准库）
+#   2. 在线音乐（FNMUSIC_ONLINE_ENABLED=true 时）：
+#      网易云音源服务（降权到专用包用户，监听 8770）
+#      + Unix Socket 接管 + 代理服务（必须 root，见 fnmusic-lib.sh 头部说明）
+#   3. 管理页面、看门狗（失败均不致命）
 #
-# 幂等：已在运行则直接返回成功。
+# 两部分互相独立：任何一部分启动失败只回滚它自己，另一部分照常运行。
+# 退出码：0 = 已启用的部分全部就绪；2 = 部分就绪（另一部分失败，看门狗会重试）；
+#         1 = 什么都没起来。cmd/main 把 2 视为启动成功（附带警告）。
+#
+# 幂等：已在运行的部分直接跳过。
 # ==============================================================================
 set -uo pipefail
 
@@ -88,7 +95,7 @@ start_proxy() {
         return 1
     fi
     if [ ! -S "${TARGET_SOCK}" ] && [ ! -S "${UPSTREAM_SOCK}" ]; then
-        lib_fail "未探测到飞牛音乐套接字 ${TARGET_SOCK}。请先在应用中心安装并启动「飞牛音乐」，然后重新启动本应用。"
+        lib_fail "未探测到飞牛音乐套接字 ${TARGET_SOCK}。请先在应用中心安装并启动「飞牛音乐」。"
         return 1
     fi
 
@@ -139,6 +146,24 @@ log_login_hint() {
     else
         lib_warn "网易云尚未扫码登录 → 当前只能播放免费曲目，「每日推荐」不可用。请在飞牛桌面打开「${APP_NAME}」图标扫码登录（或 SSH 执行 bash ${RUN_DIR}/netease_login.sh）"
     fi
+}
+
+start_online() {
+    # 先做不产生副作用的预检：飞牛音乐都不在，就没必要拉起音源服务再杀掉
+    if [ ! -S "${TARGET_SOCK}" ] && [ ! -S "${UPSTREAM_SOCK}" ]; then
+        lib_fail "未探测到飞牛音乐套接字 ${TARGET_SOCK}。请先在应用中心安装并启动「飞牛音乐」；在线音乐稍后会由看门狗自动接管。"
+        return 1
+    fi
+    if ! start_musicbox; then
+        lib_stop_pid "musicbox" "${MUSICBOX_PID}" 10
+        return 1
+    fi
+    if ! start_proxy; then
+        # 只回滚在线部分：停代理、把 socket 还给官方、停音源服务
+        bash "${SCRIPT_DIR}/stop.sh" online
+        return 1
+    fi
+    return 0
 }
 
 start_ui() {
@@ -249,27 +274,55 @@ main() {
 
     mkdir -p "${LOG_DIR}" "${PKGVAR}" 2>/dev/null
 
-    if ! "$(lib_python)" "${RUN_DIR}/bin/migrate_legacy.py" check "${PKGVAR}"; then
-        lib_fail "请先停用旧版 fnmusicext，再启动合并版。"
-        return 1
-    fi
-
     # 启动前轮转一次日志：此时还没有进程持有日志 fd，rename 是安全的
     lib_rotate_logs
 
-    bash "${SCRIPT_DIR}/enhance.sh" start || return 1
-    start_musicbox || {
-        bash "${SCRIPT_DIR}/enhance.sh" stop
+    local enhance_ok=0 online_on=0 online_ok=0
+    if bash "${SCRIPT_DIR}/enhance.sh" start; then
+        enhance_ok=1
+    else
+        lib_warn "增强接口（文件夹浏览 / 歌词 / 封面 / 元数据编辑）启动失败，在线音乐不受影响。日志: ${LOG_DIR}/enhance.log"
+    fi
+
+    if lib_online_enabled; then
+        online_on=1
+        # 旧版 fnmusicext 也会接管同一个 socket，两者不能同时运行。
+        # 检查失败时什么都没启动，也绝不能去「还原」socket——那是旧版的接管。
+        if ! "$(lib_python)" "${RUN_DIR}/bin/migrate_legacy.py" check "${PKGVAR}"; then
+            lib_fail "请先停用旧版 fnmusicext，再启动在线音乐（增强接口不受影响）。"
+        elif start_online; then
+            online_ok=1
+        else
+            lib_warn "在线音乐未能启动，飞牛音乐保持官方直连；增强接口不受影响，看门狗会稍后重试。"
+        fi
+    else
+        lib_log "在线音乐已关闭（FNMUSIC_ONLINE_ENABLED=false）：不启动音源服务、不接管 ${TARGET_SOCK}"
+        # 刚从开启切到关闭时可能还有本应用的在线进程残留，只按自己的 pidfile 收尾
+        if lib_pid_alive "${PROXY_PID}" || lib_pid_alive "${MUSICBOX_PID}"; then
+            bash "${SCRIPT_DIR}/stop.sh" online
+        fi
+    fi
+
+    local up=$(( enhance_ok + online_ok )) want=$(( 1 + online_on ))
+    if [ "${up}" -eq 0 ]; then
+        # 什么都没起来：不再拉起管理页 / 看门狗，免得应用中心显示「未运行」
+        # 而后台还挂着进程（已在运行的看门狗不受影响，它会按退避继续重试）
+        local what="增强接口"
+        [ "${online_on}" -eq 1 ] && what="增强接口与在线音乐"
+        lib_fail "启动失败：${what}均未能启动，详见 ${LOG_DIR}"
+        lib_log "=== start 失败 ==="
         return 1
-    }
-    start_proxy || {
-        bash "${SCRIPT_DIR}/stop.sh"
-        return 1
-    }
-    # 管理页面失败不致命：主功能（在线播放）不依赖它
+    fi
+
+    # 管理页面失败不致命：主功能不依赖它
     start_ui
     # 看门狗失败同样不致命：它只影响故障自愈速度
     start_watchdog
+
+    if [ "${up}" -lt "${want}" ]; then
+        lib_log "=== start 部分完成（enhance=${enhance_ok} online=${online_ok}）==="
+        return 2
+    fi
     lib_log "=== start 完成 ==="
     return 0
 }

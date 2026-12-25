@@ -1148,12 +1148,45 @@ async def api_diag(request: Request):
     }
 
 
+def online_enabled(env: dict[str, str] | None = None) -> bool:
+    """在线音乐总开关（.env 的 FNMUSIC_ONLINE_ENABLED，缺省开启）。
+
+    关闭时生命周期脚本不启动音源服务、不接管 socket，健康检查也就不该
+    把「音源不可达 / 未接管 / 未登录」当成故障摊给用户。
+    """
+    raw = (env if env is not None else _raw_env()).get("FNMUSIC_ONLINE_ENABLED", "true")
+    return str(raw).strip().lower() not in ("false", "0", "no", "off")
+
+
 @app.get("/api/health")
 async def api_health(request: Request):
     try:
         _require(request)
     except _AuthError as exc:
         return _deny(exc.msg)
+
+    env = _raw_env()
+    if not online_enabled(env):
+        enhance_health = await _probe_enhance_health()
+        problems = [] if enhance_health.get("ok") else [
+            "增强服务不可达，文件夹浏览和歌词、封面、元数据编辑暂不可用，请查看增强服务日志。"]
+        return {
+            "ok": True,
+            "healthy": not problems,
+            "problems": problems,
+            "version": get_version(),
+            "online_enabled": False,
+            "proxy": {"ok": False, "upstream": "disabled", "musicbox": "disabled"},
+            "enhance": enhance_health,
+            "musicbox_probe": {},
+            "selftest": None,
+            "netease": {},
+            "netease_error": "",
+            "socket_takeover": False,
+            "pushplus_enabled": pushplus.enabled(),
+            "pushplus_configured": bool(str(env.get("FNMUSIC_PUSHPLUS_TOKEN", "")).strip()),
+            "checked_at": int(time.time()),
+        }
 
     proxy_health, login, enhance_health = await asyncio.gather(
         _probe_proxy_health(),
@@ -1165,8 +1198,6 @@ async def api_health(request: Request):
         proxy_health = {"ok": False}
     if isinstance(login, Exception):
         login = netease_auth.LoginState(error="probe_failed")
-
-    env = _raw_env()
 
     # 逐项给出人类可读的降级原因：只要有一项不健康，页面就要把它显式摊开，
     # 而不是只回一个 ok:true 让用户对着"音源服务 unknown"猜。
@@ -1226,6 +1257,7 @@ async def api_health(request: Request):
         "healthy": not problems,
         "problems": problems,
         "version": get_version(),
+        "online_enabled": True,
         "proxy": proxy_health,
         "enhance": enhance_health,
         "musicbox_probe": {"healthz": mb_health, "auth_detail": mb_detail,
@@ -2199,6 +2231,13 @@ function renderStatus(j){
     var mbp=(j.musicbox_probe&&j.musicbox_probe.healthz)||{};
     var h="";
     h+=kv("曲库增强", (j.enhance||{}).ok?pill(true,"运行中"):pill(false,"不可达"));
+    if(j.online_enabled===false){
+      h+=kv("在线音乐", '<span class="pill warn">已关闭</span> 可在应用中心「应用设置」里开启');
+      h+=kv("检测时间", new Date((j.checked_at||0)*1000).toLocaleString());
+      var box0=$("#status");
+      if(j.healthy===false && (j.problems||[]).length){ box0.innerHTML += h; } else { box0.innerHTML=h; }
+      return;
+    }
     h+=kv("代理接管", take?pill(true,"已接管"):pill(false,"未接管"));
     h+=kv("官方后端", p.upstream==="ok"?pill(true,"连通"):pill(false,String(p.upstream||"未知")));
     h+=kv("音源服务", p.musicbox==="ok"?pill(true,"运行中"):(p.musicbox==="disabled"?pill(true,"已停用"):pill(false,String(p.musicbox||"未知"))+(mbp.detail?" · "+esc(String(mbp.detail)).slice(0,60):"")));
